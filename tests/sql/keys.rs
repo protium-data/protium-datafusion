@@ -3,7 +3,7 @@
 use datafusion::error::DataFusionError;
 use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::prelude::{JoinType, SessionConfig, SessionContext, col, lit};
-use protium::sql::session_context;
+use protium_datafusion::session_context;
 
 use super::session::{check, rows};
 

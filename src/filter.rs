@@ -22,9 +22,9 @@ use arrow::datatypes::{SchemaRef, UInt32Type};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
 use super::dynamic::{Best, Watch};
-use crate::arrow::file_column_to_arrow;
-use crate::core::file::ProtiumReader;
-use crate::core::schema::LogicalType;
+use protium::LogicalType;
+use protium::ProtiumReader;
+use protium::arrow::to_arrow_array_as;
 
 /// What the rows of a query must meet, or a part of it.
 #[derive(Debug, Clone)]
@@ -141,11 +141,13 @@ impl<R: Read + Seek> Stripe<R> {
 
     fn read(&mut self, column: usize, pages: &[usize]) -> DfResult<ArrayRef> {
         let ranges: Vec<_> = pages.iter().map(|&page| self.rows_of(page)).collect();
-        let values = self.reader.read_ranges(column, self.number, &ranges);
+        let field = self.table.field(column);
+        let values = self
+            .reader
+            .read_rows_at_stripe(field.name(), self.number, &ranges);
         let logical_type = &self.reader.schema().columns[column].logical_type;
-        let target = self.table.field(column).data_type();
         values
-            .and_then(|values| file_column_to_arrow(values, logical_type, target))
+            .and_then(|values| to_arrow_array_as(values, logical_type, field.data_type()))
             .map_err(|e| DataFusionError::External(Box::new(e)))
     }
 }
@@ -514,7 +516,7 @@ impl<R: Read + Seek> WantedRows<R> {
             let has_dictionary = |column: &usize| self.stripe.has_dictionary(*column);
             let shared: Vec<_> = columns.iter().copied().filter(has_dictionary).collect();
             self.pages.columns(&mut self.stripe, &shared)?;
-            self.stripe.reader.keep_distinct_rows();
+            self.stripe.reader.cache_distinct_rows(true);
         }
         let mut pages = self.pages.clone();
         let mut chosen = vec![true; pages.matches.len()].into();

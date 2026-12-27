@@ -1,4 +1,4 @@
-//! Integration tests for `protium::sql::ProtiumTableProvider` — DataFusion SQL
+//! Integration tests for `protium_datafusion::ProtiumTableProvider` — DataFusion SQL
 //! queries over `.protium` files.
 //!
 //! These tests use DataFusion's `SessionContext` to register a
@@ -10,11 +10,11 @@ use arrow::array::{Array, Int64Array, StringArray};
 use datafusion::catalog::TableProvider;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::*;
-use protium::sql::{ProtiumExec, ProtiumTableProvider};
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, LogicalColumn, LogicalType, ProtiumWriter,
     Schema,
 };
+use protium_datafusion::{ProtiumExec, ProtiumTableProvider};
 use tempfile::NamedTempFile;
 
 // ---------------------------------------------------------------------------

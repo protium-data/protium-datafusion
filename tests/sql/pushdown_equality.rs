@@ -16,11 +16,11 @@ use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext
 use datafusion::physical_expr::create_physical_expr;
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::prelude::{SessionContext, col, lit};
-use protium::sql::{ProtiumExec, ProtiumTableProvider};
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, ContainmentFilter, DataType, LogicalColumn,
     LogicalType, MinMaxValue, ProtiumReader, ProtiumWriter, Schema,
 };
+use protium_datafusion::{ProtiumExec, ProtiumTableProvider};
 use tempfile::NamedTempFile;
 
 // ---------------------------------------------------------------------------

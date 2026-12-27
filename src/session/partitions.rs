@@ -17,8 +17,8 @@ use ::datafusion::logical_expr::{Expr, JoinType, LogicalPlan, Operator};
 use ::datafusion::physical_plan::ExecutionPlan;
 use async_trait::async_trait;
 
-use crate::core::pages::PAGE_ROWS;
-use crate::sql::ProtiumTableProvider;
+use crate::ProtiumTableProvider;
+use protium::DEFAULT_PAGE_ROWS;
 
 /// Every query uses all CPUs of a computer that has no more of them.
 const LEAST: usize = 16;
@@ -93,7 +93,7 @@ impl<Planner: QueryPlanner + Send + Sync> QueryPlanner for FewerPartitions<Plann
 /// The best number therefore grows like the square root of the rows. On a computer with 48 cores it
 /// was about 8 for one million rows, 16 for 4 million, and 24 for 16 million.
 fn best_number(rows: usize) -> usize {
-    (rows / PAGE_ROWS).isqrt().max(LEAST)
+    (rows / DEFAULT_PAGE_ROWS).isqrt().max(LEAST)
 }
 
 /// The rows in all tables of a query, or `None` if it can have much more work than they suggest.
@@ -199,8 +199,8 @@ mod tests {
 
     use super::super::refused::SecondTry;
     use super::*;
-    use crate::DataType::I64;
-    use crate::{CoderRegistry, CoderSpec, ColumnData, ColumnSpec, LogicalColumn, ProtiumWriter};
+    use protium::DataType::I64;
+    use protium::{CoderRegistry, CoderSpec, ColumnData, ColumnSpec, LogicalColumn, ProtiumWriter};
 
     /// A table that has no rows, but says that it has some.
     #[derive(Debug)]
@@ -348,7 +348,7 @@ mod tests {
             vec![CoderSpec::new("pcodec")],
         )];
         let registry = CoderRegistry::default();
-        let schema = crate::Schema::new(columns);
+        let schema = protium::Schema::new(columns);
         let mut writer = ProtiumWriter::new(file.as_file(), schema, &registry).unwrap();
         let column = LogicalColumn::Primitive(ColumnData::I64(vec![1, 2, 2]));
         writer.write_column("x", column).unwrap();

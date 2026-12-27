@@ -1,7 +1,7 @@
 //! Numbers, dates, times and patterns in a query.
 
 use datafusion::prelude::{SessionConfig, SessionContext};
-use protium::sql::session_context;
+use protium_datafusion::session_context;
 
 use super::session::{check, rows};
 

@@ -22,7 +22,7 @@ use super::using::{
     without_marks,
 };
 
-/// Plans a SQL statement for a session of [`session_context`](crate::sql::session_context).
+/// Plans a SQL statement for a session of [`session_context`](crate::session_context).
 ///
 /// [`SessionContext::sql`](::datafusion::prelude::SessionContext::sql) has more errors, because it
 /// does not change the statement:
@@ -40,7 +40,7 @@ use super::using::{
 /// ```rust,no_run
 /// # async fn example() -> datafusion::error::Result<()> {
 /// use datafusion::prelude::*;
-/// use protium::sql::{create_logical_plan, session_context};
+/// use protium_datafusion::{create_logical_plan, session_context};
 ///
 /// let ctx = session_context(SessionConfig::new());
 /// let plan = create_logical_plan(&ctx.state(), "SELECT 1 AS x ORDER BY 1").await?;

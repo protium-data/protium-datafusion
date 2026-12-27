@@ -1,21 +1,19 @@
+#![warn(missing_docs)]
+#![warn(rustdoc::broken_intra_doc_links)]
+#![warn(rustdoc::private_intra_doc_links)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! DataFusion SQL query support for `.protium` files.
 //!
-//! This module exposes [`crate::sql::ProtiumTableProvider`], which implements
+//! This crate exposes [`crate::ProtiumTableProvider`], which implements
 //! DataFusion's `TableProvider` trait so that `.protium` files can be
 //! registered with a `SessionContext` and queried via SQL.
-//!
-//! # Feature gate
-//!
-//! This module is only compiled when the `datafusion` Cargo feature is
-//! enabled. The feature transitively enables the `arrow` feature.
 //!
 //! # Example
 //!
 //! ```rust,no_run
-//! # #[cfg(feature = "datafusion")]
 //! # async fn example() -> datafusion::error::Result<()> {
 //! use datafusion::prelude::*;
-//! use protium::sql::{ProtiumTableProvider, session_context};
+//! use protium_datafusion::{ProtiumTableProvider, session_context};
 //!
 //! let provider = ProtiumTableProvider::try_new("data.protium").unwrap();
 //! let ctx = session_context(SessionConfig::new());
@@ -28,7 +26,7 @@
 //!
 //! # Projection pushdown
 //!
-//! When DataFusion requests a column subset, [`crate::sql::ProtiumTableProvider`]
+//! When DataFusion requests a column subset, [`crate::ProtiumTableProvider`]
 //! passes the projection down to the underlying `ProtiumExec`, which
 //! reads only the requested columns from disk — Protium's existing
 //! column-pruning machinery handles the byte-level work.
@@ -88,12 +86,12 @@ use ::datafusion::physical_expr::create_physical_expr;
 use ::datafusion::physical_plan::ExecutionPlan;
 use arrow::datatypes::{DataType, SchemaRef};
 
-use crate::arrow::{decode_dictionaries, schema_to_arrow};
-use crate::core::file::FileMetadata;
-use crate::core::registry::CoderRegistry;
-use crate::core::schema::Schema as ProtiumSchema;
-use crate::sql::filter::Condition;
-use crate::sql::pruning::{ColumnCache, min_max_to_scalar};
+use crate::filter::Condition;
+use crate::pruning::{ColumnCache, min_max_to_scalar};
+use protium::CoderRegistry;
+use protium::FileMetadata;
+use protium::Schema as ProtiumSchema;
+use protium::arrow::{decode_dictionaries, schema_to_arrow};
 
 /// Open a file. The errors of [`File`] do not say which file it is.
 fn open(path: &Path) -> io::Result<File> {
@@ -139,15 +137,15 @@ impl ProtiumTableProvider {
     ///
     /// # Errors
     ///
-    /// Returns a [`crate::ProtiumError`] if the file cannot be opened or
+    /// Returns a [`protium::ProtiumError`] if the file cannot be opened or
     /// if its schema is not representable as an Arrow schema.
     ///
     /// [`scan`]: ProtiumTableProvider::scan
-    pub fn try_new(path: impl Into<PathBuf>) -> crate::Result<Self> {
+    pub fn try_new(path: impl Into<PathBuf>) -> protium::Result<Self> {
         let path: PathBuf = path.into();
         let file = open(&path)?;
         let registry = CoderRegistry::default();
-        let reader = crate::ProtiumReader::new(file, &registry)?;
+        let reader = protium::ProtiumReader::new(file, &registry)?;
         Self::from_reader(path, reader)
     }
 
@@ -159,22 +157,22 @@ impl ProtiumTableProvider {
     ///
     /// # Errors
     ///
-    /// Returns a [`crate::ProtiumError`] if the file cannot be opened, the hash
+    /// Returns a [`protium::ProtiumError`] if the file cannot be opened, the hash
     /// is not found by the resolver, or the schema cannot be represented as an
     /// Arrow schema.
     pub fn try_new_with_catalog(
         path: impl Into<PathBuf>,
-        resolver: impl Fn(&blake3::Hash) -> crate::Result<crate::core::schema::Schema> + 'static,
-    ) -> crate::Result<Self> {
+        resolver: impl Fn(&blake3::Hash) -> protium::Result<protium::Schema> + 'static,
+    ) -> protium::Result<Self> {
         let path: PathBuf = path.into();
         let file = open(&path)?;
         let registry = CoderRegistry::default();
-        let reader = crate::ProtiumReader::new_with_resolver(file, &registry, resolver)?;
+        let reader = protium::ProtiumReader::new_with_resolver(file, &registry, resolver)?;
         Self::from_reader(path, reader)
     }
 
     /// Shared initialization from an already-opened `ProtiumReader`.
-    fn from_reader(path: PathBuf, reader: crate::ProtiumReader<File>) -> crate::Result<Self> {
+    fn from_reader(path: PathBuf, reader: protium::ProtiumReader<File>) -> protium::Result<Self> {
         let metadata = reader.metadata();
         let protium_schema = metadata.schema();
         let stripe_count = reader.stripe_count();
@@ -232,14 +230,14 @@ impl ProtiumTableProvider {
             row_size += width.unwrap_or(if has_length { 4 } else { 0 }) as u64;
             parts.push((&spec.name, has_length));
         }
-        let bytes = || -> crate::Result<u64> {
+        let bytes = || -> protium::Result<u64> {
             let file = File::open(&self.path)?;
-            let mut reader = crate::ProtiumReader::from_metadata(file, self.metadata.clone())?;
+            let mut reader = protium::ProtiumReader::from_metadata(file, self.metadata.clone())?;
             let mut bytes = self.total_rows * row_size;
             for (name, has_length) in &parts {
                 // This also reads where the column is. While the threads of the scan start, it
                 // would take longer.
-                let encoded = reader.column_bytes(name)?;
+                let encoded = reader.column_byte_size(name)?;
                 // The file does not say how long texts and lists are: at least as long as what
                 // it has of them.
                 if *has_length {
@@ -267,12 +265,13 @@ impl ProtiumTableProvider {
         conditions.retain(|condition| !condition.columns().is_empty());
         if conditions.len() > 1
             && let Ok(file) = File::open(&self.path)
-            && let Ok(mut reader) = crate::ProtiumReader::from_metadata(file, self.metadata.clone())
+            && let Ok(mut reader) =
+                protium::ProtiumReader::from_metadata(file, self.metadata.clone())
         {
             conditions.sort_by_cached_key(|condition| {
                 let names = condition.columns().iter();
                 let names = names.map(|&column| &self.metadata.schema().columns[column].name);
-                let sizes = names.map(|name| reader.column_bytes(name).unwrap_or(u64::MAX));
+                let sizes = names.map(|name| reader.column_byte_size(name).unwrap_or(u64::MAX));
                 sizes.fold(0, u64::saturating_add)
             });
         }
@@ -381,7 +380,7 @@ impl TableProvider for ProtiumTableProvider {
         if let Some(limit) = limit {
             let mut rows = 0;
             let enough = stripes.iter().position(|&stripe| {
-                rows += self.metadata.stripe_rows(stripe);
+                rows += self.metadata.stripe_row_counts()[stripe];
                 rows >= limit as u64
             });
             stripes.truncate(enough.map_or(stripes.len(), |last| last + 1));
@@ -454,12 +453,12 @@ impl TableProvider for ProtiumTableProvider {
 /// DataFusion planner (it might make wrong cost-model assumptions).
 fn build_column_statistics(
     col_name: &str,
-    logical_type: &crate::LogicalType,
-    per_stripe: Option<&Vec<Vec<crate::PhysicalColumnStats>>>,
+    logical_type: &protium::LogicalType,
+    per_stripe: Option<&Vec<Vec<protium::PhysicalColumnStats>>>,
     stripe_count: usize,
 ) -> ColumnStatistics {
-    use crate::core::schema::LogicalType;
     use datafusion::common::ScalarValue;
+    use protium::LogicalType;
 
     // Determine which physical leaf holds meaningful min/max data.
     // This is `LeafSelection::leaf_indices` in `pruning.rs` without dictionaries:

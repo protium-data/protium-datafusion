@@ -19,11 +19,11 @@ use datafusion::datasource::MemTable;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::SessionContext;
 use protium::schema::encodings::default_encodings;
-use protium::sql::{ProtiumExec, ProtiumTableProvider};
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, DateUnit, I256, LogicalColumn,
     LogicalType, ProtiumWriter, Schema, TimeUnit, f16,
 };
+use protium_datafusion::{ProtiumExec, ProtiumTableProvider};
 use tempfile::TempDir;
 
 /// SplitMix64: enough randomness for test data, and the same on every run.

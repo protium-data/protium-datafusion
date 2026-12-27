@@ -48,10 +48,9 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, NegativeExpr, TryCastExpr};
 use datafusion::physical_optimizer::pruning::{PruningPredicateBuilder, PruningStatistics};
 
-use crate::core::file::{FileMetadata, ProtiumReader};
-use crate::core::footer_stats::{bloom_keys, equality_leaf};
-use crate::core::schema::{DateUnit, LogicalType, TimeUnit};
-use crate::{ContainmentFilter, MinMaxValue, PhysicalColumnStats};
+use protium::{ColumnFilters, MinMaxValue, PhysicalColumnStats};
+use protium::{DateUnit, LogicalType, TimeUnit};
+use protium::{FileMetadata, ProtiumReader};
 
 /// Which stripes can have rows that meet a filter on the fields of `table`. `None` if the
 /// statistics cannot tell.
@@ -130,7 +129,7 @@ pub fn min_max_to_scalar(value: &MinMaxValue) -> Option<ScalarValue> {
         MinMaxValue::U32(v) => Some(ScalarValue::UInt32(Some(*v))),
         MinMaxValue::U64(v) => Some(ScalarValue::UInt64(Some(*v))),
         MinMaxValue::Bool(v) => Some(ScalarValue::Boolean(Some(*v))),
-        MinMaxValue::F16(v) => Some(ScalarValue::Float16(Some(crate::f16::from_f32(*v)))),
+        MinMaxValue::F16(v) => Some(ScalarValue::Float16(Some(protium::f16::from_f32(*v)))),
         MinMaxValue::F32(v) => Some(ScalarValue::Float32(Some(*v))),
         MinMaxValue::F64(v) => Some(ScalarValue::Float64(Some(*v))),
         MinMaxValue::Utf8(s) => Some(ScalarValue::Utf8(Some(s.clone()))),
@@ -181,8 +180,8 @@ pub fn min_max_to_scalar(value: &MinMaxValue) -> Option<ScalarValue> {
         }),
         // Date: value is days (Days) or millis (Millis).
         MinMaxValue::Date { value, unit } => match unit {
-            crate::DateUnit::Days => Some(ScalarValue::Date32(Some(*value as i32))),
-            crate::DateUnit::Millis => Some(ScalarValue::Date64(Some(*value))),
+            protium::DateUnit::Days => Some(ScalarValue::Date32(Some(*value as i32))),
+            protium::DateUnit::Millis => Some(ScalarValue::Date64(Some(*value))),
         },
         // Datetime: value is the raw i64 in the stored unit.
         MinMaxValue::Datetime {
@@ -192,14 +191,16 @@ pub fn min_max_to_scalar(value: &MinMaxValue) -> Option<ScalarValue> {
         } => {
             let tz: Option<Arc<str>> = timezone.as_deref().map(Arc::from);
             match unit {
-                crate::TimeUnit::Seconds => Some(ScalarValue::TimestampSecond(Some(*value), tz)),
-                crate::TimeUnit::Millis => {
+                protium::TimeUnit::Seconds => Some(ScalarValue::TimestampSecond(Some(*value), tz)),
+                protium::TimeUnit::Millis => {
                     Some(ScalarValue::TimestampMillisecond(Some(*value), tz))
                 }
-                crate::TimeUnit::Micros => {
+                protium::TimeUnit::Micros => {
                     Some(ScalarValue::TimestampMicrosecond(Some(*value), tz))
                 }
-                crate::TimeUnit::Nanos => Some(ScalarValue::TimestampNanosecond(Some(*value), tz)),
+                protium::TimeUnit::Nanos => {
+                    Some(ScalarValue::TimestampNanosecond(Some(*value), tz))
+                }
             }
         }
     }
@@ -211,8 +212,8 @@ pub fn min_max_to_scalar(value: &MinMaxValue) -> Option<ScalarValue> {
 
 /// Per-stripe min/max/null_count statistics adapter for DataFusion pruning.
 ///
-/// Created in [`crate::sql::ProtiumTableProvider`]'s `scan` implementation from
-/// the file footer before building [`crate::sql::ProtiumExec`].  Implements
+/// Created in [`crate::ProtiumTableProvider`]'s `scan` implementation from
+/// the file footer before building [`crate::ProtiumExec`].  Implements
 /// `PruningStatistics` so DataFusion can evaluate a `PruningPredicate` against it.
 #[derive(Debug)]
 pub struct ProtiumPruningStatistics {
@@ -226,7 +227,7 @@ pub struct ProtiumPruningStatistics {
     /// Bounds and null counts.
     pub(super) stats: ColumnCache<Vec<Vec<PhysicalColumnStats>>>,
     /// Equality filters.
-    pub(super) filters: ColumnCache<Vec<Option<ContainmentFilter>>>,
+    pub(super) filters: ColumnCache<ColumnFilters>,
 }
 
 impl ProtiumPruningStatistics {
@@ -239,16 +240,6 @@ impl ProtiumPruningStatistics {
                 .collect()
         };
         self.stats.get(column, load).ok()
-    }
-
-    /// One filter per stripe, or `None` where the stripe has none. `leaf` holds the values.
-    fn column_filters(
-        &self,
-        column: &str,
-        leaf: usize,
-    ) -> crate::Result<Arc<Vec<Option<ContainmentFilter>>>> {
-        self.filters
-            .get(column, |reader| reader.leaf_filters(column, leaf))
     }
 }
 
@@ -273,8 +264,8 @@ impl<T> ColumnCache<T> {
     fn get(
         &self,
         column: &str,
-        load: impl FnOnce(&mut ProtiumReader<File>) -> crate::Result<T>,
-    ) -> crate::Result<Arc<T>> {
+        load: impl FnOnce(&mut ProtiumReader<File>) -> protium::Result<T>,
+    ) -> protium::Result<Arc<T>> {
         let mut loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(known) = loaded.get(column) {
             return Ok(Arc::clone(known));
@@ -518,7 +509,7 @@ fn build_date32_array(values: &[Option<MinMaxValue>]) -> Option<ArrayRef> {
             v.as_ref().and_then(|x| match x {
                 MinMaxValue::Date {
                     value,
-                    unit: crate::DateUnit::Days,
+                    unit: protium::DateUnit::Days,
                 } => Some(*value as i32),
                 _ => None,
             })
@@ -542,7 +533,7 @@ fn build_date64_array(values: &[Option<MinMaxValue>]) -> Option<ArrayRef> {
             v.as_ref().and_then(|x| match x {
                 MinMaxValue::Date {
                     value,
-                    unit: crate::DateUnit::Millis,
+                    unit: protium::DateUnit::Millis,
                 } => Some(*value),
                 _ => None,
             })
@@ -748,17 +739,11 @@ impl PruningStatistics for ProtiumPruningStatistics {
 
     fn contained(&self, column: &Column, values: &HashSet<ScalarValue>) -> Option<BooleanArray> {
         let col_name = &column.name;
-        let lt = self.column_types.get(col_name.as_str())?;
-        let leaf = equality_leaf(lt)?;
-
-        // `MinMaxValue`s for the DistinctSet lookup, raw bytes for the Bloom
-        // lookup. A value the filters cannot represent might be in any stripe,
-        // so one of them makes the whole question unanswerable.
+        // A value the filters cannot represent might be in any stripe.
         let mmvs: Vec<MinMaxValue> = values
             .iter()
             .map(scalar_to_min_max_value)
             .collect::<Option<_>>()?;
-        let byte_keys: Vec<Vec<u8>> = mmvs.iter().flat_map(bloom_keys).collect();
 
         // `false` means the stripe holds none of `values`. A possible match is
         // reported as null, never as `true`: `true` would claim the stripe holds
@@ -767,13 +752,13 @@ impl PruningStatistics for ProtiumPruningStatistics {
         //
         // Filters only save work, so one that cannot be read means "unknown"
         // rather than a failed query.
-        let filters = self.column_filters(col_name, leaf).ok()?;
+        let filters = self
+            .filters
+            .get(col_name, |reader| reader.column_filters(col_name))
+            .ok()?;
         let result: Vec<Option<bool>> = filters
-            .iter()
-            .map(|filter| {
-                let filter = filter.as_ref()?;
-                (!filter_might_contain_any(filter, &mmvs, &byte_keys)).then_some(false)
-            })
+            .might_contain_any(&mmvs)
+            .map(|possible| (!possible).then_some(false))
             .collect();
         Some(BooleanArray::from(result))
     }
@@ -841,22 +826,5 @@ fn scalar_to_min_max_value(sv: &ScalarValue) -> Option<MinMaxValue> {
             Some(MinMaxValue::Uuid(u128::from_be_bytes(bytes)))
         }
         _ => None,
-    }
-}
-
-/// Return `true` if the filter might contain any of the provided values.
-///
-/// For `DistinctSet`: exact O(N×K) lookup.
-/// For `Bloom`: hash-and-probe for each byte key.
-fn filter_might_contain_any(
-    filter: &ContainmentFilter,
-    mmvs: &[MinMaxValue],
-    byte_keys: &[Vec<u8>],
-) -> bool {
-    match filter {
-        ContainmentFilter::DistinctSet(set) => mmvs.iter().any(|v| set.iter().any(|s| s == v)),
-        ContainmentFilter::Bloom { bits, m, k } => byte_keys
-            .iter()
-            .any(|key| crate::bloom_might_contain(bits, *m, *k, key)),
     }
 }

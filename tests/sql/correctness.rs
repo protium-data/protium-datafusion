@@ -17,11 +17,11 @@ use arrow::array::{
     ListArray, StringArray, StructArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use datafusion::prelude::SessionContext;
-use protium::sql::ProtiumTableProvider;
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, FieldSpec, LogicalColumn, LogicalType,
     ProtiumWriter, Schema,
 };
+use protium_datafusion::ProtiumTableProvider;
 use tempfile::NamedTempFile;
 
 // ---------------------------------------------------------------------------

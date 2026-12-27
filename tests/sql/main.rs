@@ -1,6 +1,5 @@
 //! SQL queries with DataFusion.
 
-mod command;
 mod correctness;
 mod dynamic_filters;
 mod keys;
@@ -20,5 +19,6 @@ mod subqueries;
 #[path = "../common/table.rs"]
 #[allow(dead_code)]
 mod table;
+mod unknown_columns;
 mod using;
 mod values;

@@ -50,7 +50,7 @@ use self::values::{RightConversions, RightValues};
 use super::exec::ProtiumExec;
 
 /// A session with this configuration in which DataFusion 56 gives fewer wrong answers, and
-/// [`ProtiumExec`](crate::sql::ProtiumExec) skips more. It avoids these errors:
+/// [`ProtiumExec`](crate::ProtiumExec) skips more. It avoids these errors:
 ///
 /// - If the result of a `GROUP BY` is joined and grouped again, a later `GROUP BY` or `ORDER BY`
 ///   ignores columns, `DISTINCT` does nothing, joins lose rows, and window functions count too few
@@ -108,7 +108,7 @@ use super::exec::ProtiumExec;
 /// that is not used later. Write such a query in SQL, with a subquery in `FROM`.
 ///
 /// Only without the filters of joins, `ORDER BY` with `LIMIT`, `min` and `max` tell a
-/// [`ProtiumExec`](crate::sql::ProtiumExec) while it reads which rows they still need.
+/// [`ProtiumExec`](crate::ProtiumExec) while it reads which rows they still need.
 ///
 /// With more than 16 CPUs, queries that read few rows have fewer partitions than there are CPUs,
 /// because that is faster. They have as many as you want if the option

@@ -1,0 +1,46 @@
+[package]
+name = "protium-datafusion"
+version = "0.1.0"
+edition = "2024"
+# DataFusion 56 needs it. The crate `protium` itself works with 1.88.
+rust-version = "1.95"
+license = "MIT"
+description = "A DataFusion table provider for .protium files."
+readme = "README.md"
+repository = "https://github.com/protium-data/protium-datafusion"
+keywords = ["datafusion", "sql", "columnar", "arrow", "protium"]
+categories = ["database-implementations"]
+
+[dependencies]
+protium = { path = "../protium", version = "0.1.0", default-features = false, features = ["arrow"] }
+arrow = { version = "60.2", default-features = false }
+async-trait = "0.1"
+# The hash of a schema in a catalog.
+blake3 = "1"
+# The version of Arrow must be the one that DataFusion needs. Cargo.lock has Arrow 60.2, because
+# 60.3 rounds times before 1970 down and DataFusion 56 expects that it rounds towards 1970.
+datafusion = { version = "56", default-features = false, features = [
+    "nested_expressions",
+    "string_expressions",
+    "datetime_expressions",
+    "encoding_expressions",
+    "regex_expressions",
+    "crypto_expressions",
+    "unicode_expressions",
+    "sql",
+] }
+futures-core = { version = "0.3", default-features = false }
+
+[dev-dependencies]
+arbitrary = { version = "1.4", features = ["derive"] }
+arbtest = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+
+[lib]
+bench = false
+
+[[bench]]
+name = "sqlite_comparison_report"
+harness = false

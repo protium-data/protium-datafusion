@@ -1,7 +1,7 @@
 //! Queries that DataFusion alone refuses, and `session_context` does not.
 
 use datafusion::prelude::{SessionConfig, SessionContext};
-use protium::sql::session_context;
+use protium_datafusion::session_context;
 
 use super::session::rows;
 
@@ -24,7 +24,7 @@ pub(super) async fn sessions() -> [SessionContext; 2] {
 }
 
 /// Checks our answers, and that DataFusion alone has none or another one. If it does not any more,
-/// the code for this error in `src/sql/session/` can go.
+/// the code for this error in `src/session/` can go.
 pub(super) async fn check(queries: &[(&str, &[&str])]) {
     let [ours, plain] = sessions().await;
     for (query, expected) in queries {

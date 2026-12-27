@@ -4,7 +4,7 @@ use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::error::Result;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
-use protium::sql::{create_logical_plan, session_context};
+use protium_datafusion::{create_logical_plan, session_context};
 
 pub(super) async fn session(tables: &[&str]) -> SessionContext {
     let context = session_context(SessionConfig::new().with_target_partitions(4));
@@ -48,7 +48,7 @@ async fn answer(context: &SessionContext, plan: LogicalPlan, query: &str) -> Res
 }
 
 /// Checks the answers, and that `SessionContext::sql` has others or an error. If it does not any
-/// more, the code for this in `src/sql/session/statement.rs` or `using.rs` can go.
+/// more, the code for this in `src/session/statement.rs` or `using.rs` can go.
 pub(super) async fn check(context: &SessionContext, queries: &[(&str, &str)]) {
     for (query, expected) in queries {
         let answer = ours(context, query).await.expect(query);

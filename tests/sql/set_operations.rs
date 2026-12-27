@@ -1,5 +1,5 @@
 //! `INTERSECT ALL`, `EXCEPT ALL` and `UNION` in recursive queries, see
-//! `src/sql/session/set_operations.rs`.
+//! `src/session/set_operations.rs`.
 //!
 //! The expected answers are those of DuckDB 2.0.1.
 
@@ -9,8 +9,8 @@ use datafusion::arrow::array::{ArrayRef, Int32Array, Int64Array, ListArray, Reco
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Int64Type, Schema};
 use datafusion::prelude::SessionConfig;
 use protium::arrow::{from_arrow_array, schema_from_arrow};
-use protium::sql::{ProtiumTableProvider, session_context};
 use protium::{CoderRegistry, ProtiumWriter};
+use protium_datafusion::{ProtiumTableProvider, session_context};
 use tempfile::NamedTempFile;
 
 use super::session::{check, rows, sessions};

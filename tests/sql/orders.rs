@@ -1,7 +1,7 @@
 //! Sorts and limits next to window functions and joins.
 
 use datafusion::prelude::SessionConfig;
-use protium::sql::session_context;
+use protium_datafusion::session_context;
 
 use super::session::{check, rows};
 
