@@ -173,7 +173,7 @@ async fn stripes_read(path: &Path, filter: Expr) -> Vec<usize> {
 // Test 1 — DistinctSet round-trip
 // ---------------------------------------------------------------------------
 
-/// Write a 5-row Utf8 column; verify the footer carries a `DistinctSet` with
+/// Write a Utf8 column of 50 rows; verify the footer carries a `DistinctSet` with
 /// the three distinct values.
 #[test]
 fn filter_t1_distinct_set_roundtrip() {
@@ -188,7 +188,7 @@ fn filter_t1_distinct_set_roundtrip() {
     let mut w = ProtiumWriter::new(file, schema, &registry).expect("writer");
     w.write_column(
         "col",
-        LogicalColumn::utf8(["a", "b", "a", "c", "b"]).unwrap(),
+        LogicalColumn::utf8(["a", "b", "a", "c", "b"].repeat(10)).unwrap(),
     )
     .expect("write");
     w.finish().expect("finish");
@@ -572,11 +572,13 @@ fn filter_t9_numeric_equality() {
     let tmp = NamedTempFile::new().expect("tempfile");
 
     // Stripe 0: small integers not including 12345.
-    let stripe0: Vec<i64> = (0..100).collect();
+    let stripe0: Vec<i64> = (0..1600).map(|i| i % 100).collect();
     // Stripe 1: contains 12345.
-    let stripe1: Vec<i64> = vec![12345, 99999];
+    let stripe1: Vec<i64> = (0..32)
+        .map(|i| if i == 9 { 12345 } else { 99999 })
+        .collect();
     // Stripe 2: large numbers not including 12345.
-    let stripe2: Vec<i64> = (20000..20100).collect();
+    let stripe2: Vec<i64> = (0..1600).map(|i| 20000 + i % 100).collect();
 
     write_i64_stripes(tmp.path(), &[stripe0, stripe1, stripe2]);
 
@@ -596,8 +598,8 @@ fn filter_t9_numeric_equality() {
             );
         }
         ContainmentFilter::Bloom { .. } => {
-            // 100 elements → still below the 256 threshold, so DistinctSet expected.
-            panic!("expected DistinctSet for 100-element stripe");
+            // 100 values are fewer than 256, and there are 16 rows for each.
+            panic!("expected DistinctSet for 100 values in 1,600 rows");
         }
     }
 
@@ -909,28 +911,28 @@ fn filter_t15_dictionary_columns_prune() {
         if i > 0 {
             w.finish_stripe().expect("finish_stripe");
         }
-        w.write_column("d", LogicalColumn::dict_encode_utf8([word; 2]).unwrap())
+        w.write_column("d", LogicalColumn::dict_encode_utf8([word; 32]).unwrap())
             .expect("write d");
         w.write_column(
             "k",
             LogicalColumn::Nullable {
-                present: vec![true, false],
+                present: [true, false].repeat(16),
                 value: Box::new(
-                    LogicalColumn::dict_encode_primitive(ColumnData::I64(vec![number]))
+                    LogicalColumn::dict_encode_primitive(ColumnData::I64(vec![number; 16]))
                         .expect("dict"),
                 ),
             },
         )
         .expect("write k");
-        w.write_column("b", LogicalColumn::binary([word; 2]).unwrap())
+        w.write_column("b", LogicalColumn::binary([word; 32]).unwrap())
             .expect("write b");
     }
     w.finish().expect("finish");
 
     for (sql, rows) in [
-        ("SELECT * FROM t WHERE d = 'nr'", 2),
-        ("SELECT * FROM t WHERE k = 5", 1),
-        ("SELECT * FROM t WHERE b = X'6e72'", 2),
+        ("SELECT * FROM t WHERE d = 'nr'", 32),
+        ("SELECT * FROM t WHERE k = 5", 16),
+        ("SELECT * FROM t WHERE b = X'6e72'", 32),
     ] {
         assert_eq!(
             total_rows(&tokio_run!(run_sql(tmp.path(), sql))),
