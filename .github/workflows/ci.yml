@@ -1,8 +1,13 @@
 name: CI
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 env:
+  RUSTFLAGS: -D warnings
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_INCREMENTAL: 0
 jobs:
@@ -15,19 +20,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          path: project
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: protium-data/protium
-          path: protium
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - working-directory: project
-        run: |
+      - run: |
           cargo fmt --check
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo build --locked --no-default-features
           cargo test --locked --all-features
+
+  oldest-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95"
+      - run: cargo check --locked

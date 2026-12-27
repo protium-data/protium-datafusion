@@ -1,0 +1,22 @@
+name: Random queries
+
+on:
+  schedule:
+    - cron: "23 3 * * 0,3"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  queries:
+    name: queries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --all-features --test sql -- random_queries joins_and_orders
+        env:
+          ARBTEST_BUDGET_MS: 600000

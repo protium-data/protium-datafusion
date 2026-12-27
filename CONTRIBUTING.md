@@ -1,8 +1,7 @@
 # Contributing
 
 Follow the [Protium coding style](https://github.com/protium-data/protium/blob/main/STYLE.md).
-Use the local checkouts described in the [README](README.md). Run these checks before a change
-is ready for review.
+Run these checks before a change is ready for review.
 
 ```bash
 cargo fmt --check

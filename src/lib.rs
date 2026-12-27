@@ -601,3 +601,7 @@ fn scalar_max(
         _ => a,
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod guide {}
