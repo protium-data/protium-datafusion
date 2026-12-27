@@ -1,6 +1,4 @@
-# unwrap/expect/panic are denied in library + binary code (see `#![deny(...)]` in
-# src/lib.rs and src/main.rs) but allowed in test code, where a panic IS the
-# failure signal.
+# The provider denies unwrap, expect and panic. Tests use them to report failures.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
