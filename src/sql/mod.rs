@@ -69,12 +69,15 @@ pub use exec::ProtiumExec;
 pub use pruning::ProtiumPruningStatistics;
 
 use std::any::Any;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use ::async_trait::async_trait;
 use ::datafusion::catalog::{Session, TableProvider};
 use ::datafusion::common::stats::Precision;
+use ::datafusion::common::tree_node::TreeNode;
 use ::datafusion::common::{ColumnStatistics, DFSchema, Statistics};
 use ::datafusion::datasource::TableType;
 use ::datafusion::error::{DataFusionError, Result as DfResult};
@@ -90,6 +93,27 @@ use crate::core::registry::CoderRegistry;
 use crate::core::schema::Schema as ProtiumSchema;
 use crate::sql::filter::Condition;
 use crate::sql::pruning::{ColumnCache, min_max_to_scalar};
+
+/// Open a file. The errors of [`File`] do not say which file it is.
+fn open(path: &Path) -> io::Result<File> {
+    File::open(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+/// Whether a filter has a pattern such as `100\%`. DataFusion 47 takes the backslash for a
+/// character of the text when it looks for stripes without matching rows, and finds too many.
+fn has_escaped_pattern(filter: &Expr) -> DfResult<bool> {
+    let is_escaped = |e: &Expr| {
+        let text = match e {
+            Expr::Literal(value) => value.try_as_str().flatten(),
+            _ => None,
+        };
+        Ok(text.is_some_and(|text| text.contains('\\')))
+    };
+    filter.exists(|e| match e {
+        Expr::Like(like) => like.pattern.exists(is_escaped),
+        _ => Ok(false),
+    })
+}
 
 /// DataFusion [`TableProvider`] for a `.protium` file.
 ///
@@ -135,16 +159,8 @@ impl ProtiumTableProvider {
     ///
     /// [`scan`]: ProtiumTableProvider::scan
     pub fn try_new(path: impl Into<PathBuf>) -> crate::Result<Self> {
-        use std::fs::File;
-
         let path: PathBuf = path.into();
-        let file = File::open(&path).map_err(|e| {
-            crate::ProtiumError::Format(format!(
-                "ProtiumTableProvider: cannot open {}: {e}",
-                path.display()
-            ))
-        })?;
-
+        let file = open(&path)?;
         let registry = CoderRegistry::default();
         let reader = crate::ProtiumReader::new(file, &registry)?;
         Self::from_reader(path, reader)
@@ -165,26 +181,15 @@ impl ProtiumTableProvider {
         path: impl Into<PathBuf>,
         resolver: impl Fn(&blake3::Hash) -> crate::Result<crate::core::schema::Schema> + 'static,
     ) -> crate::Result<Self> {
-        use std::fs::File;
-
         let path: PathBuf = path.into();
-        let file = File::open(&path).map_err(|e| {
-            crate::ProtiumError::Format(format!(
-                "ProtiumTableProvider: cannot open {}: {e}",
-                path.display()
-            ))
-        })?;
-
+        let file = open(&path)?;
         let registry = CoderRegistry::default();
         let reader = crate::ProtiumReader::new_with_resolver(file, &registry, resolver)?;
         Self::from_reader(path, reader)
     }
 
     /// Shared initialization from an already-opened `ProtiumReader`.
-    fn from_reader(
-        path: PathBuf,
-        reader: crate::ProtiumReader<std::fs::File>,
-    ) -> crate::Result<Self> {
+    fn from_reader(path: PathBuf, reader: crate::ProtiumReader<File>) -> crate::Result<Self> {
         let metadata = reader.metadata();
         let protium_schema = metadata.schema();
         let stripe_count = reader.stripe_count();
@@ -192,7 +197,8 @@ impl ProtiumTableProvider {
         // Many DataFusion functions (`abs`, `median`, unary minus) do not accept
         // dictionaries of numbers. Dictionaries of strings speed up GROUP BY. Arrow
         // cannot mark a dictionary as one of UUIDs.
-        let arrow_schema = Arc::new(decode_dictionaries(&schema_to_arrow(protium_schema), |t| {
+        let arrow_schema = schema_to_arrow(protium_schema)?;
+        let arrow_schema = Arc::new(decode_dictionaries(&arrow_schema, |t| {
             t.is_primitive() || matches!(t, DataType::FixedSizeBinary(_))
         }));
 
@@ -237,7 +243,7 @@ impl ProtiumTableProvider {
             names.push(spec.name.as_str());
         }
         let bytes = || -> crate::Result<u64> {
-            let file = std::fs::File::open(&self.path)?;
+            let file = File::open(&self.path)?;
             let mut reader = crate::ProtiumReader::from_metadata(file, self.metadata.clone())?;
             let sizes = names.iter().map(|name| reader.column_bytes(name));
             let columns: u64 = sizes.sum::<crate::Result<u64>>()?;
@@ -256,7 +262,7 @@ impl ProtiumTableProvider {
         // Without columns, there is nothing to read before the condition is checked.
         conditions.retain(|condition| !condition.columns().is_empty());
         if conditions.len() > 1
-            && let Ok(file) = std::fs::File::open(&self.path)
+            && let Ok(file) = File::open(&self.path)
             && let Ok(mut reader) = crate::ProtiumReader::from_metadata(file, self.metadata.clone())
         {
             conditions.sort_by_cached_key(|condition| {
@@ -355,10 +361,14 @@ impl TableProvider for ProtiumTableProvider {
         // Column names without a table, as in the filters.
         let names = DFSchema::try_from(table.as_ref().clone())?;
         for filter in filters {
+            let has_escaped_pattern = has_escaped_pattern(filter)?;
             let Ok(filter) = create_physical_expr(filter, &names, state.execution_props()) else {
                 continue;
             };
             conditions.extend(Condition::new(Arc::clone(&filter), table));
+            if has_escaped_pattern {
+                continue;
+            }
             let can_match = PruningPredicate::try_new(filter, Arc::clone(table))
                 .and_then(|predicate| predicate.prune(&self.pruning_stats));
             if let Ok(can_match) = can_match {

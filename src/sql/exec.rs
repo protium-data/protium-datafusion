@@ -8,7 +8,6 @@
 use std::any::Any;
 use std::fmt;
 use std::fs::File;
-use std::io;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -263,9 +262,7 @@ struct Stripes {
 impl Stripes {
     fn read(&mut self, stripe: usize) -> DfResult<RecordBatch> {
         let scan = &self.scan;
-        // The errors of `File` do not say which file it is.
-        let file = File::open(&scan.path)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", scan.path.display())))?;
+        let file = File::open(&scan.path)?;
         let mut reader = ProtiumReader::from_metadata(file, scan.metadata.clone())
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let mut rows = scan.metadata.stripe_rows(stripe) as usize;
@@ -300,7 +297,12 @@ impl Stream for Stripes {
             let stripe = self.scan.stripes[i];
             match self.read(stripe) {
                 Ok(batch) if batch.num_rows() == 0 => {}
-                batch => return Poll::Ready(Some(batch)),
+                Ok(batch) => return Poll::Ready(Some(Ok(batch))),
+                // A query can read several files.
+                Err(e) => {
+                    let file = format!("reading '{}'", self.scan.path.display());
+                    return Poll::Ready(Some(Err(e.context(file))));
+                }
             }
         }
         Poll::Ready(None)

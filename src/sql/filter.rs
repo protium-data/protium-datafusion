@@ -21,7 +21,7 @@ use arrow::compute::{FilterBuilder, and, prep_null_mask_filter, take};
 use arrow::datatypes::{SchemaRef, UInt32Type};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
-use crate::arrow::to_arrow_array_as;
+use crate::arrow::file_column_to_arrow;
 use crate::core::file::ProtiumReader;
 
 /// What the rows of a query must meet, or a part of it.
@@ -146,7 +146,7 @@ impl<R: Read + Seek> Selection<'_, R> {
         let logical_type = &self.reader.schema().columns[column].logical_type;
         let target = self.table.field(column).data_type();
         values
-            .and_then(|values| to_arrow_array_as(values, logical_type, target))
+            .and_then(|values| file_column_to_arrow(values, logical_type, target))
             .map_err(|e| DataFusionError::External(Box::new(e)))
     }
 

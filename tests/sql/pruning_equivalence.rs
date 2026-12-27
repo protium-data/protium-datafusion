@@ -18,6 +18,7 @@ use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::datasource::MemTable;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::SessionContext;
+use protium::schema::encodings::default_encodings;
 use protium::sql::{ProtiumExec, ProtiumTableProvider};
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, DateUnit, I256, LogicalColumn,
@@ -403,7 +404,10 @@ fn predicate(rng: &mut Rng) -> String {
         ),
     };
     let typed = rng.pick(&["g", "i", "j", "l", "m", "o", "p", "q", "r", "u"]);
-    match rng.range(0, 46) {
+    let pattern = rng.pick(&["v1%", "v_5", "%5", "v05", "v0%z", "%"]);
+    match rng.range(0, 48) {
+        46 => format!("s {not}LIKE '{pattern}'"),
+        47 => format!("d {not}LIKE '{pattern}'"),
         25..36 => format!("{typed} {op} {}", literal(typed, v)),
         36..45 => format!(
             "{typed} {not}IN ({}, {})",
@@ -547,6 +551,44 @@ fn pages_without_a_match_are_left_out() {
         }
         assert!(skipped > 0, "{}", sample.name);
     }
+}
+
+/// A pattern with a backslash cannot skip stripes, but its rows are known after reading it.
+#[test]
+fn pages_without_a_match_of_an_escaped_pattern_are_left_out() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("t");
+    let columns = ["name", "x"].map(|name| {
+        let lt = match name {
+            "name" => LogicalType::Utf8,
+            _ => prim(DataType::I64),
+        };
+        ColumnSpec::new(name, lt.clone(), default_encodings(&lt))
+    });
+    let file = std::fs::File::create(&path).unwrap();
+    let schema = Schema::new(columns.into());
+    let mut writer = ProtiumWriter::new(file, schema, &CoderRegistry::default()).unwrap();
+    let rows = 50_000;
+    let names = (0..rows).map(|row| format!("cell_{row}"));
+    let names = LogicalColumn::utf8(names).unwrap();
+    writer.write_column("name", names).unwrap();
+    let numbers = ColumnData::I64((0..rows).collect());
+    writer
+        .write_column("x", LogicalColumn::Primitive(numbers))
+        .unwrap();
+    writer.finish().unwrap();
+
+    let ctx = SessionContext::new();
+    let table = ProtiumTableProvider::try_new(&path).unwrap();
+    ctx.register_table("t", Arc::new(table)).unwrap();
+    runtime().block_on(async {
+        let query = r"SELECT x FROM t WHERE name LIKE '%\_49999'";
+        let plan = ctx.sql(query).await.unwrap();
+        let plan = plan.create_physical_plan().await.unwrap();
+        let found = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+        assert_eq!(texts(&found), ["49999"]);
+        assert_eq!(pages_skipped(&plan), 3);
+    });
 }
 
 #[test]

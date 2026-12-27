@@ -648,6 +648,38 @@ fn range_filters_skip_stripes_of_dictionary_columns() {
     assert_eq!(keep(col("s").gt(lit("v10"))), vec![1, 2]);
 }
 
+/// `starts_with` becomes a pattern with a backslash.
+#[test]
+fn patterns_with_escaped_wildcards_find_all_rows() {
+    let tmp = NamedTempFile::new().unwrap();
+    let schema = Schema::new(vec![ColumnSpec::new(
+        "val",
+        LogicalType::Utf8,
+        utf8_pipeline(),
+    )]);
+    let file = std::fs::File::create(tmp.path()).unwrap();
+    let mut w = ProtiumWriter::new(file, schema, &CoderRegistry::default()).unwrap();
+    for texts in [["100%", "100% sure"], ["my_name", "my_names"]] {
+        w.write_column("val", LogicalColumn::utf8(texts).unwrap())
+            .unwrap();
+        w.finish_stripe().unwrap();
+    }
+    w.finish().unwrap();
+
+    let found = |filter: &str| {
+        let query = format!("SELECT val FROM t WHERE {filter} ORDER BY val");
+        collect_str(&tokio_run!(run_sql(tmp.path(), &query)))
+    };
+    assert_eq!(found(r"val LIKE '100\%'"), ["100%"]);
+    assert_eq!(found(r"val LIKE 'my\_name%'"), ["my_name", "my_names"]);
+    assert_eq!(found("starts_with(val, '100%')"), ["100%", "100% sure"]);
+    assert_eq!(found(r"val NOT LIKE 'my\_%'"), ["100%", "100% sure"]);
+
+    // Other patterns skip stripes.
+    let keep = |filter| tokio_run!(stripes_read(tmp.path(), filter));
+    assert_eq!(keep(col("val").like(lit("my%"))), [1]);
+}
+
 #[test]
 fn filters_on_booleans_skip_stripes() {
     let tmp = NamedTempFile::new().expect("tempfile");
