@@ -26,9 +26,9 @@
 //!
 //! # Equality filters
 //!
-//! `=` and `IN` also consult the per-stripe [`ContainmentFilter`]s, for every
-//! supported type except booleans and decimals. They are read from the
-//! file the first time a query compares the column and kept for later queries.
+//! For `=` and `IN`, [`ColumnFilters`] can rule out stripes for every supported
+//! type except booleans and decimals. Queries share the filters, which are loaded
+//! the first time a query compares the column.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
