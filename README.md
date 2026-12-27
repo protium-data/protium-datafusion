@@ -31,9 +31,9 @@ tempfile = "3"
 A file becomes a table of a DataFusion session. Queries read only the columns that they need, and
 skip stripes and pages where no row can match.
 
-For times before 1970, pin `arrow-cast = "=60.2.0"`. The next version rounds such times
-in another way than DataFusion 56 expects, and a condition that converts them to a larger unit, for
-example to seconds, does not find all rows.
+This crate pins `arrow-cast` to 60.2.0. Version 60.3 rounds times before 1970 down.
+DataFusion 56 expects truncation toward zero when it rewrites a filter, so a query
+with that version can miss rows.
 
 ```rust
 use datafusion::prelude::SessionConfig;

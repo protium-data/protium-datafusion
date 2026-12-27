@@ -2147,6 +2147,7 @@ dependencies = [
  "arbitrary",
  "arbtest",
  "arrow",
+ "arrow-cast",
  "async-trait",
  "blake3",
  "datafusion",
