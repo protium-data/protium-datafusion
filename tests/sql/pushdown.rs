@@ -25,11 +25,11 @@ use datafusion::physical_expr::create_physical_expr;
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{SessionContext, col, lit};
-use protium::sql::{ProtiumExec, ProtiumTableProvider};
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, DateUnit, LogicalColumn,
     LogicalType, ProtiumWriter, Schema, TimeUnit,
 };
+use protium_datafusion::{ProtiumExec, ProtiumTableProvider};
 use tempfile::NamedTempFile;
 
 // ---------------------------------------------------------------------------

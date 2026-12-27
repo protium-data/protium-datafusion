@@ -1,13 +1,13 @@
 //! Smoke test: SELECT count(*) FROM hits_1 via DataFusion.
 //!
 //! Usage:
-//!   cargo run --release --features datafusion --example datafusion_smoke
+//!   cargo run --release --example datafusion_smoke
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use ::datafusion::prelude::*;
-use protium::sql::ProtiumTableProvider;
+use protium_datafusion::ProtiumTableProvider;
 
 #[tokio::main]
 async fn main() -> ::datafusion::error::Result<()> {

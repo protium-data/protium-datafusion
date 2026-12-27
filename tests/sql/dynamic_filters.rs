@@ -25,8 +25,8 @@ use datafusion::physical_plan::filter_pushdown::{
 use datafusion::physical_plan::{ExecutionPlan, SortOrderPushdownResult, collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use protium::arrow::{from_arrow_array, schema_from_arrow};
-use protium::sql::{ProtiumExec, ProtiumTableProvider, session_context};
 use protium::{CoderRegistry, ProtiumReader, ProtiumWriter};
+use protium_datafusion::{ProtiumExec, ProtiumTableProvider, session_context};
 use tempfile::TempDir;
 
 use super::table::below;

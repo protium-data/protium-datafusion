@@ -8,7 +8,7 @@
 //! accepted.
 //!
 //! Run:
-//!   cargo bench --features datafusion --bench sqlite_comparison_report
+//!   cargo bench --bench sqlite_comparison_report
 
 use std::fmt::Write as FmtWrite;
 use std::path::Path;
@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{Array, Float64Array, Int64Array};
 use datafusion::prelude::SessionContext;
-use protium::sql::ProtiumTableProvider;
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, LogicalColumn, ProtiumWriter, Schema,
 };
+use protium_datafusion::ProtiumTableProvider;
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 

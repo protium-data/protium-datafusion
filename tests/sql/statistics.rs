@@ -19,11 +19,11 @@ use datafusion::catalog::TableProvider;
 use datafusion::common::stats::Precision;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::prelude::SessionContext;
-use protium::sql::ProtiumTableProvider;
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, LogicalColumn, LogicalType,
     ProtiumWriter, Schema,
 };
+use protium_datafusion::ProtiumTableProvider;
 use tempfile::NamedTempFile;
 
 // ---------------------------------------------------------------------------

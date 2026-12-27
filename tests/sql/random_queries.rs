@@ -19,10 +19,10 @@ use datafusion::logical_expr::{Expr, Operator, binary_expr, cast, lit, try_cast}
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext, ident};
 use datafusion::scalar::ScalarValue;
 use protium::arrow::{from_arrow_array, schema_from_arrow, to_arrow_array};
-use protium::sql::ProtiumTableProvider;
 use protium::{
     CoderRegistry, ColumnData, ColumnSpec, DataType, LogicalColumn, LogicalType, ProtiumWriter,
 };
+use protium_datafusion::ProtiumTableProvider;
 
 use super::table::{self, below, column, one_kind_of_null_in_arrow, schema};
 

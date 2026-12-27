@@ -2,7 +2,7 @@
 
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use protium::sql::session_context;
+use protium_datafusion::session_context;
 
 /// The rows of a query, with a space between two values.
 pub(super) async fn rows(context: &SessionContext, query: &str) -> Vec<String> {
@@ -37,7 +37,7 @@ pub(super) async fn sessions(tables: &[&str]) -> [SessionContext; 2] {
 }
 
 /// Checks the answers of `session_context`, and that DataFusion alone gives others. If it does not
-/// any more, the code for this error in `src/sql/session.rs` can go.
+/// any more, the code for this error in `src/session.rs` can go.
 pub(super) async fn check(tables: &[&str], queries: &[(&str, &[&str])]) {
     let [ours, plain] = sessions(tables).await;
     for (query, expected) in queries {

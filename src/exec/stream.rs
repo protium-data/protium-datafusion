@@ -1,7 +1,7 @@
 //! The rows of a partition of a scan, stripe by stripe.
 //!
 //! Operators such as `ORDER BY` with a limit find out while the query runs which rows they do
-//! not need, see [`dynamic`](crate::sql::dynamic). The sooner they know, the less is read. So the
+//! not need, see [`dynamic`](crate::dynamic). The sooner they know, the less is read. So the
 //! stripes and pages with the best rows are read first, a few pages at a time, and partitions
 //! that have nothing to go by wait until others have read a page.
 
@@ -19,9 +19,9 @@ use arrow::record_batch::RecordBatch;
 use futures_core::Stream;
 
 use super::ProtiumExec;
-use crate::core::file::ProtiumReader;
-use crate::sql::dynamic::Watch;
-use crate::sql::filter::WantedRows;
+use crate::dynamic::Watch;
+use crate::filter::WantedRows;
+use protium::ProtiumReader;
 
 /// The batches of a partition: one for every stripe, or a few if a filter changes while the
 /// query runs.
@@ -144,7 +144,7 @@ impl Stripes {
         let file = File::open(&scan.path)?;
         let reader = ProtiumReader::from_metadata(file, scan.metadata.clone())
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let rows = scan.metadata.stripe_rows(stripe) as usize;
+        let rows = scan.metadata.stripe_row_counts()[stripe] as usize;
         let rows = rows.min(self.missing);
         if let Some(filter) = &scan.dynamic_filter {
             filter.add_opened();

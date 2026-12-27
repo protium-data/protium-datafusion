@@ -40,7 +40,7 @@ use arrow::datatypes::SchemaRef;
 use super::dynamic::{self, Best, DynamicFilter};
 use super::filter::Condition;
 use super::pruning::ProtiumPruningStatistics;
-use crate::core::file::FileMetadata;
+use protium::FileMetadata;
 
 mod stream;
 
@@ -97,7 +97,7 @@ impl ProtiumExec {
         pruning_stats: Arc<ProtiumPruningStatistics>,
     ) -> DfResult<Self> {
         let mut statistics = statistics.project(columns.as_ref());
-        if stripes.len() < metadata.stripes() {
+        if stripes.len() < metadata.stripe_row_counts().len() {
             statistics = statistics.to_inexact();
         }
         let all = || (0..table.fields().len()).collect();
@@ -162,7 +162,7 @@ impl ProtiumExec {
 
     /// Divide the stripes among up to `count` partitions with about as many rows.
     pub(super) fn with_partitions(mut self, count: usize) -> Self {
-        let rows = |stripe: &usize| self.metadata.stripe_rows(*stripe) as u128;
+        let rows = |stripe: &usize| self.metadata.stripe_row_counts()[*stripe] as u128;
         let total: u128 = self.stripes.iter().map(rows).sum();
         let count = count.min(self.stripes.len()).max(1);
         let mut partitions = Vec::with_capacity(count);
@@ -206,7 +206,7 @@ impl DisplayAs for ProtiumExec {
             "ProtiumExec: path={}, stripes={}/{}, partitions={}, columns={names:?}",
             self.path.display(),
             self.stripes.len(),
-            self.metadata.stripes(),
+            self.metadata.stripe_row_counts().len(),
             self.partitions.len(),
         )?;
         if let Some(best) = self.best {
@@ -371,7 +371,7 @@ impl ExecutionPlan for ProtiumExec {
             )));
         };
         if partition == 0 {
-            let skipped = self.metadata.stripes() - self.stripes.len();
+            let skipped = self.metadata.stripe_row_counts().len() - self.stripes.len();
             let count = MetricBuilder::new(&self.metrics).counter("stripes_skipped", partition);
             count.add(skipped);
         }

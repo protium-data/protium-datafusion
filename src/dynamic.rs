@@ -342,9 +342,9 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use super::*;
-    use crate::schema::encodings::default_encodings;
-    use crate::sql::ProtiumTableProvider;
-    use crate::{
+    use crate::ProtiumTableProvider;
+    use protium::schema::encodings::default_encodings;
+    use protium::{
         CoderRegistry, ColumnData, ColumnSpec, DataType, LogicalColumn, LogicalType, ProtiumWriter,
     };
 
@@ -355,7 +355,7 @@ mod tests {
             data_type: DataType::I64,
         };
         let column = ColumnSpec::new("x", i64.clone(), default_encodings(&i64));
-        let schema = crate::Schema::new(vec![column]);
+        let schema = protium::Schema::new(vec![column]);
         let output = File::create(file.path()).unwrap();
         let mut writer = ProtiumWriter::new(output, schema, &CoderRegistry::default()).unwrap();
         for number in 0..stripes {

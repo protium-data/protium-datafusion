@@ -3,7 +3,7 @@
 //! The expected answers are those of DuckDB 2.0.1, except for the places of the columns of `*`.
 
 use datafusion::prelude::SessionConfig;
-use protium::sql::session_context;
+use protium_datafusion::session_context;
 
 use super::statement::{check, ours, plain, session};
 

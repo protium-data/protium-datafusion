@@ -1,0 +1,47 @@
+[package]
+name = "protium-datafusion"
+version = "0.1.0"
+edition = "2024"
+# DataFusion 56 needs it. The crate `protium` itself works with 1.88.
+rust-version = "1.95"
+license = "MIT"
+description = "A DataFusion table provider for .protium files."
+readme = "README.md"
+repository = "https://github.com/protium-data/protium-datafusion"
+keywords = ["datafusion", "sql", "columnar", "arrow", "protium"]
+categories = ["database-implementations"]
+
+[dependencies]
+protium = { git = "https://github.com/protium-data/protium.git", rev = "74c6b225ceb16d50dd12a937eb066312b1e45c1d", version = "0.1.0", default-features = false, features = ["arrow"] }
+arrow = { version = "60.2", default-features = false }
+async-trait = "0.1"
+# The hash of a schema in a catalog.
+blake3 = "1"
+# DataFusion 56 rewrites timestamp predicates assuming truncation toward zero.
+# arrow-cast 60.3 rounds negative timestamps down and can lose matching rows.
+arrow-cast = { version = "=60.2.0", default-features = false }
+datafusion = { version = "56", default-features = false, features = [
+    "nested_expressions",
+    "string_expressions",
+    "datetime_expressions",
+    "encoding_expressions",
+    "regex_expressions",
+    "crypto_expressions",
+    "unicode_expressions",
+    "sql",
+] }
+futures-core = { version = "0.3", default-features = false }
+
+[dev-dependencies]
+arbitrary = { version = "1.4", features = ["derive"] }
+arbtest = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+
+[lib]
+bench = false
+
+[[bench]]
+name = "sqlite_comparison_report"
+harness = false
