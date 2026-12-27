@@ -2120,7 +2120,7 @@ dependencies = [
 [[package]]
 name = "protium"
 version = "0.1.0"
-source = "git+https://github.com/protium-data/protium.git?rev=74c6b225ceb16d50dd12a937eb066312b1e45c1d#74c6b225ceb16d50dd12a937eb066312b1e45c1d"
+source = "git+https://github.com/protium-data/protium.git?rev=a93f320ed9898a0dff466454ffeb27c3401a0c36#a93f320ed9898a0dff466454ffeb27c3401a0c36"
 dependencies = [
  "arrow",
  "blake3",
