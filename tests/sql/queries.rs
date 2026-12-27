@@ -491,7 +491,7 @@ async fn scan(
     }
     ids.sort_unstable();
     let mut scan = plan;
-    while scan.as_any().downcast_ref::<ProtiumExec>().is_none() {
+    while scan.downcast_ref::<ProtiumExec>().is_none() {
         scan = Arc::clone(scan.children()[0]);
     }
     (scan, ids)

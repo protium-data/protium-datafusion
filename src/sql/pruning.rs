@@ -41,14 +41,57 @@ use arrow::array::{
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use datafusion::common::Column;
-use datafusion::common::ScalarValue;
+use arrow::datatypes::{DataType, Schema};
+use datafusion::common::tree_node::TreeNode;
+use datafusion::common::{Column, Result as DfResult, ScalarValue};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{CastExpr, NegativeExpr, TryCastExpr};
 use datafusion::physical_optimizer::pruning::PruningStatistics;
 
 use crate::core::file::{FileMetadata, ProtiumReader};
-use crate::core::footer_stats::equality_leaf;
+use crate::core::footer_stats::{bloom_keys, equality_leaf};
 use crate::core::schema::{DateUnit, LogicalType, TimeUnit};
 use crate::{ContainmentFilter, MinMaxValue, PhysicalColumnStats};
+
+// ---------------------------------------------------------------------------
+// Conversions of columns
+// ---------------------------------------------------------------------------
+
+/// Whether every conversion in a filter keeps the order of the values. Only then does the
+/// smallest and the largest value of a stripe say whether rows can match. DataFusion takes this
+/// for granted, except for the time of the day.
+///
+/// `TRY_CAST` also makes nulls that the statistics do not count. And a minus sign does not change
+/// the smallest integer: there is no positive one that is so large.
+pub(super) fn conversions_keep_order(
+    filter: &Arc<dyn PhysicalExpr>,
+    table: &Schema,
+) -> DfResult<bool> {
+    let changes_order = filter.exists(|e| {
+        let Some(cast) = e.downcast_ref::<CastExpr>() else {
+            return Ok(e.is::<TryCastExpr>() || e.is::<NegativeExpr>());
+        };
+        let from = cast.expr().data_type(table)?;
+        Ok(!keeps_order(&from, cast.cast_type()))
+    })?;
+    Ok(!changes_order)
+}
+
+/// Conversions that are not listed may change the order, as that of a point in time to the time
+/// of the day does: 23:00 comes before 07:00 of the next day.
+fn keeps_order(from: &DataType, to: &DataType) -> bool {
+    let is_utc = |zone: &Option<Arc<str>>| matches!(zone.as_deref(), None | Some("UTC" | "+00:00"));
+    match (from, to) {
+        (DataType::Dictionary(_, from), _) => keeps_order(from, to),
+        (_, DataType::Dictionary(_, to)) => keeps_order(from, to),
+        // In other time zones, clocks are set back.
+        (DataType::Timestamp(_, zone), DataType::Date32) => is_utc(zone),
+        (DataType::Timestamp(_, from), DataType::Timestamp(_, to)) => is_utc(from) && is_utc(to),
+        _ => {
+            from == to || from.is_numeric() && to.is_numeric() || from.is_string() && to.is_string()
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Scalar conversion helper (used by both pruning and statistics)
@@ -690,7 +733,7 @@ impl PruningStatistics for ProtiumPruningStatistics {
         sel.null_counts()
     }
 
-    fn row_counts(&self, _column: &Column) -> Option<ArrayRef> {
+    fn row_counts(&self) -> Option<ArrayRef> {
         // Row count is per-stripe, not per-column.
         let arr: UInt64Array = self.stripe_row_counts.iter().copied().map(Some).collect();
         Some(Arc::new(arr))
@@ -708,10 +751,7 @@ impl PruningStatistics for ProtiumPruningStatistics {
             .iter()
             .map(scalar_to_min_max_value)
             .collect::<Option<_>>()?;
-        let byte_keys: Vec<Vec<u8>> = mmvs
-            .iter()
-            .map(crate::min_max_value_to_hash_bytes)
-            .collect();
+        let byte_keys: Vec<Vec<u8>> = mmvs.iter().flat_map(bloom_keys).collect();
 
         // `false` means the stripe holds none of `values`. A possible match is
         // reported as null, never as `true`: `true` would claim the stripe holds

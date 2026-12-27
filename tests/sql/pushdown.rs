@@ -20,8 +20,10 @@ use datafusion::catalog::TableProvider;
 use datafusion::common::stats::Precision;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::physical_expr::create_physical_expr;
-use datafusion::physical_optimizer::pruning::PruningPredicate;
+use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
+use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{SessionContext, col, lit};
 use protium::sql::{ProtiumExec, ProtiumTableProvider};
 use protium::{
@@ -203,10 +205,7 @@ async fn stripes_read(path: &Path, filter: Expr) -> Vec<usize> {
         .expect("scan");
 
     // Downcast to ProtiumExec.
-    let exec = plan
-        .as_any()
-        .downcast_ref::<ProtiumExec>()
-        .expect("ProtiumExec");
+    let exec = plan.downcast_ref::<ProtiumExec>().expect("ProtiumExec");
     exec.stripes().to_vec()
 }
 
@@ -458,9 +457,13 @@ fn pruning_b5_predicate_eval() {
     let df_schema = DFSchema::try_from(arrow_schema.as_ref().clone()).expect("DFSchema");
     let filter = col("val").gt(lit(1000i64));
     let exec_props = datafusion::execution::context::ExecutionProps::new();
-    let phys_expr = create_physical_expr(&filter, &df_schema, &exec_props).expect("phys_expr");
+    let context = PhysicalPlanningContext::default();
+    let phys_expr = create_physical_expr(&filter, &df_schema, &exec_props, &context);
 
-    let pp = PruningPredicate::try_new(phys_expr, Arc::clone(arrow_schema)).expect("PP");
+    let builder = PruningPredicateBuilder::new().with_file_schema(Arc::clone(arrow_schema));
+    let pp = builder
+        .try_build(phys_expr.expect("phys_expr"))
+        .expect("PP");
     let keep = pp.prune(stats).expect("prune");
 
     assert_eq!(keep, vec![false, false, true]);
@@ -806,4 +809,239 @@ fn math_works_on_dictionary_floats() {
         .map(str::trim)
         .collect();
     assert_eq!(cells[1..5], ["12.5", "1.0", "-12.5", "Float64"]);
+}
+
+/// How many rows and stripes a query with this condition reads. The file has a table `t`.
+fn rows_and_stripes(path: &Path, condition: &str) -> (usize, usize) {
+    fn stripes(plan: &dyn ExecutionPlan) -> usize {
+        match plan.downcast_ref::<ProtiumExec>() {
+            Some(scan) => scan.stripes().len(),
+            None => plan.children().iter().map(|p| stripes(p.as_ref())).sum(),
+        }
+    }
+    let context = SessionContext::new();
+    let table = ProtiumTableProvider::try_new(path).unwrap();
+    context.register_table("t", Arc::new(table)).unwrap();
+    tokio_run!(async {
+        let query = format!("SELECT * FROM t WHERE {condition}");
+        let query = context.sql(&query).await.unwrap();
+        let plan = query.create_physical_plan().await.unwrap();
+        let batches = collect(Arc::clone(&plan), context.task_ctx()).await;
+        (total_rows(&batches.unwrap()), stripes(plan.as_ref()))
+    })
+}
+
+fn with_defaults(name: &str, logical_type: LogicalType) -> ColumnSpec {
+    let encodings = protium::schema::encodings::default_encodings(&logical_type);
+    ColumnSpec::new(name, logical_type, encodings)
+}
+
+const I64: LogicalType = LogicalType::Primitive {
+    data_type: DataType::I64,
+};
+
+/// The guide of the program has a table of the conditions that can skip stripes.
+#[test]
+fn conditions_of_the_guide_skip_stripes() {
+    let tmp = NamedTempFile::new().unwrap();
+    let nullable_text = LogicalType::Nullable {
+        inner: Box::new(LogicalType::Utf8),
+    };
+    let schema = Schema::new(vec![
+        with_defaults("cell", I64),
+        with_defaults("name", nullable_text),
+        with_defaults("ts", LogicalType::Utf8),
+        with_defaults(
+            "at",
+            LogicalType::Datetime {
+                unit: TimeUnit::Seconds,
+                timezone: Some("UTC".into()),
+            },
+        ),
+        with_defaults("id", LogicalType::Uuid),
+    ]);
+    let file = std::fs::File::create(tmp.path()).unwrap();
+    let mut w = ProtiumWriter::new(file, schema, &CoderRegistry::default()).unwrap();
+    for (cell, name) in [
+        (1, Some("abc")),
+        (9, Some("abd")),
+        (10, Some("xabc")),
+        (12, None),
+    ] {
+        let name = LogicalColumn::Nullable {
+            present: vec![name.is_some()],
+            value: Box::new(LogicalColumn::utf8(name).unwrap()),
+        };
+        let ts = LogicalColumn::utf8([format!("2026-01-{cell:02}T08:00:00Z")]).unwrap();
+        for (column, values) in [
+            (
+                "cell",
+                LogicalColumn::Primitive(ColumnData::I64(vec![cell])),
+            ),
+            ("name", name),
+            ("ts", ts),
+            (
+                "at",
+                LogicalColumn::Datetime {
+                    // 2026-01-01T08:00:00Z is the first one.
+                    values: vec![1_767_254_400 + (cell - 1) * 86_400],
+                },
+            ),
+            ("id", LogicalColumn::Uuid(vec![cell as u128])),
+        ] {
+            w.write_column(column, values).unwrap();
+        }
+        w.finish_stripe().unwrap();
+    }
+    w.finish().unwrap();
+
+    for (condition, rows, stripes) in [
+        ("cell = 9", 1, 1),
+        ("cell < 9", 1, 1),
+        ("cell <= 9", 2, 2),
+        ("cell > 9", 2, 2),
+        ("cell >= 10", 2, 2),
+        ("cell BETWEEN 9 AND 10", 2, 2),
+        ("cell IN (9, 12)", 2, 2),
+        ("cell > 9.5", 2, 2),
+        ("cell > '9'", 2, 2),
+        // The last stripe has only a null.
+        ("name LIKE 'abc%'", 1, 2),
+        ("starts_with(name, 'abc')", 1, 2),
+        ("name IS NULL", 1, 1),
+        ("name IS NOT NULL", 3, 3),
+        ("ts >= '2026-01-09' AND ts < '2026-01-10'", 1, 1),
+        ("at >= '2026-01-09' AND at < '2026-01-10'", 1, 1),
+        ("at::date = '2026-01-09'", 1, 1),
+        ("date_trunc('day', at) = '2026-01-09'", 1, 1),
+        ("cell = 1 OR cell = 12", 2, 2),
+        ("NOT (cell > 9)", 2, 2),
+        ("id = X'00000000000000000000000000000009'", 1, 1),
+        ("id > X'00000000000000000000000000000009'", 2, 2),
+        // These can skip a stripe only if it has no other values.
+        ("cell <> 9", 3, 3),
+        ("cell NOT IN (9, 10)", 2, 2),
+        // These read everything.
+        ("name LIKE '%abc'", 2, 4),
+        ("name ILIKE 'ABC%'", 1, 4),
+        ("coalesce(name, 'x') = 'x'", 1, 4),
+        ("cell + 1 = 10", 1, 4),
+        ("abs(cell) = 9", 1, 4),
+        ("ts::date = '2026-01-09'", 1, 4),
+        ("date_trunc('day', ts) = '2026-01-09'", 1, 4),
+    ] {
+        let found = rows_and_stripes(tmp.path(), condition);
+        assert_eq!(found, (rows, stripes), "{condition}");
+    }
+}
+
+/// DataFusion and Arrow must round times before 1970 in the same way.
+#[test]
+fn times_before_1970_can_be_converted_to_seconds() {
+    let tmp = NamedTempFile::new().unwrap();
+    let time = LogicalType::Datetime {
+        unit: TimeUnit::Millis,
+        timezone: None,
+    };
+    let schema = Schema::new(vec![with_defaults("at", time)]);
+    let file = std::fs::File::create(tmp.path()).unwrap();
+    let mut w = ProtiumWriter::new(file, schema, &CoderRegistry::default()).unwrap();
+    for values in [vec![-1500, -1000, -999], vec![-1, 0, 999]] {
+        w.write_column("at", LogicalColumn::Datetime { values })
+            .unwrap();
+        w.finish_stripe().unwrap();
+    }
+    w.finish().unwrap();
+
+    let second = "arrow_cast(at, 'Timestamp(Second, None)')";
+    let (all, _) = rows_and_stripes(tmp.path(), "true");
+    let count = |op: &str| {
+        let condition = format!("{second} {op} '1970-01-01T00:00:00'");
+        rows_and_stripes(tmp.path(), &condition).0
+    };
+    // What the conversion itself gives, without a condition that could be changed.
+    let is_zero = format!("coalesce({second}::text, '') = '1970-01-01T00:00:00'");
+    let (expected, _) = rows_and_stripes(tmp.path(), &is_zero);
+    assert_eq!(count("="), expected);
+    assert_eq!(count("<") + count("=") + count(">"), all);
+}
+
+/// 23:00 comes before 07:00 of the next day, so the first and the last time in a stripe do not
+/// say which times of the day it has.
+#[test]
+fn conversions_that_change_the_order_find_all_rows() {
+    let tmp = NamedTempFile::new().unwrap();
+    let time = LogicalType::Datetime {
+        unit: TimeUnit::Seconds,
+        timezone: Some("UTC".into()),
+    };
+    let schema = Schema::new(vec![with_defaults("at", time), with_defaults("n", I64)]);
+    let file = std::fs::File::create(tmp.path()).unwrap();
+    let mut w = ProtiumWriter::new(file, schema, &CoderRegistry::default()).unwrap();
+    // 08:00, 23:00 and 07:00 of the next day, from 2026-01-01 on and from 2026-01-03 on.
+    for day in [1_767_225_600, 1_767_398_400] {
+        let values = [8, 23, 31].map(|hour| day + hour * 3600).to_vec();
+        w.write_column("at", LogicalColumn::Datetime { values })
+            .unwrap();
+        let numbers = ColumnData::I64(vec![-5, 0, 5]);
+        w.write_column("n", LogicalColumn::Primitive(numbers))
+            .unwrap();
+        w.finish_stripe().unwrap();
+    }
+    w.finish().unwrap();
+
+    for (condition, rows, stripes) in [
+        ("at::time > '12:00'", 2, 2),
+        ("at::time = '23:00'", 2, 2),
+        ("NOT n::boolean", 2, 2),
+        ("n::boolean = false", 2, 2),
+        ("n::boolean < true", 2, 2),
+        (
+            "TRY_CAST(at::bigint AS TINYINT) IS NOT DISTINCT FROM NULL",
+            6,
+            2,
+        ),
+        // These keep the order.
+        ("at::date = '2026-01-04'", 1, 1),
+        ("at::date < '2026-01-03'", 3, 1),
+        (
+            "arrow_cast(at, 'Timestamp(Millisecond, None)') > '2026-01-03'",
+            3,
+            1,
+        ),
+        ("at > '2026-01-03'", 3, 1),
+        ("n::double < -5.5", 0, 0),
+    ] {
+        let found = rows_and_stripes(tmp.path(), condition);
+        assert_eq!(found, (rows, stripes), "{condition}");
+    }
+}
+
+/// There is no 128 with 8 bits, so the opposite of -128 is -128.
+#[test]
+fn the_smallest_integer_has_no_opposite() {
+    let tmp = NamedTempFile::new().unwrap();
+    let data_type = DataType::I8;
+    let schema = Schema::new(vec![with_defaults(
+        "n",
+        LogicalType::Primitive { data_type },
+    )]);
+    let file = std::fs::File::create(tmp.path()).unwrap();
+    let mut w = ProtiumWriter::new(file, schema, &CoderRegistry::default()).unwrap();
+    for values in [vec![-128, -128], vec![1, 2]] {
+        w.write_column("n", LogicalColumn::Primitive(ColumnData::I8(values)))
+            .unwrap();
+        w.finish_stripe().unwrap();
+    }
+    w.finish().unwrap();
+
+    for (condition, rows) in [
+        ("-n < 0", 4),
+        ("-n = -128", 2),
+        ("-n >= -1", 1),
+        ("n > 0", 2),
+    ] {
+        let found = rows_and_stripes(tmp.path(), condition).0;
+        assert_eq!(found, rows, "{condition}");
+    }
 }

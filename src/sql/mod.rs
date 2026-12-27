@@ -15,10 +15,10 @@
 //! # #[cfg(feature = "datafusion")]
 //! # async fn example() -> datafusion::error::Result<()> {
 //! use datafusion::prelude::*;
-//! use protium::sql::ProtiumTableProvider;
+//! use protium::sql::{ProtiumTableProvider, session_context};
 //!
 //! let provider = ProtiumTableProvider::try_new("data.protium").unwrap();
-//! let ctx = SessionContext::new();
+//! let ctx = session_context(SessionConfig::new());
 //! ctx.register_table("my_table", std::sync::Arc::new(provider))?;
 //! let df = ctx.sql("SELECT count(*) FROM my_table").await?;
 //! df.show().await?;
@@ -64,11 +64,12 @@
 pub mod exec;
 mod filter;
 pub mod pruning;
+mod session;
 
 pub use exec::ProtiumExec;
 pub use pruning::ProtiumPruningStatistics;
+pub use session::{create_logical_plan, session_context};
 
-use std::any::Any;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -77,13 +78,13 @@ use std::sync::{Arc, OnceLock};
 use ::async_trait::async_trait;
 use ::datafusion::catalog::{Session, TableProvider};
 use ::datafusion::common::stats::Precision;
-use ::datafusion::common::tree_node::TreeNode;
 use ::datafusion::common::{ColumnStatistics, DFSchema, Statistics};
 use ::datafusion::datasource::TableType;
 use ::datafusion::error::{DataFusionError, Result as DfResult};
+use ::datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use ::datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use ::datafusion::physical_expr::create_physical_expr;
-use ::datafusion::physical_optimizer::pruning::PruningPredicate;
+use ::datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use ::datafusion::physical_plan::ExecutionPlan;
 use arrow::datatypes::{DataType, SchemaRef};
 
@@ -97,22 +98,6 @@ use crate::sql::pruning::{ColumnCache, min_max_to_scalar};
 /// Open a file. The errors of [`File`] do not say which file it is.
 fn open(path: &Path) -> io::Result<File> {
     File::open(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
-}
-
-/// Whether a filter has a pattern such as `100\%`. DataFusion 47 takes the backslash for a
-/// character of the text when it looks for stripes without matching rows, and finds too many.
-fn has_escaped_pattern(filter: &Expr) -> DfResult<bool> {
-    let is_escaped = |e: &Expr| {
-        let text = match e {
-            Expr::Literal(value) => value.try_as_str().flatten(),
-            _ => None,
-        };
-        Ok(text.is_some_and(|text| text.contains('\\')))
-    };
-    filter.exists(|e| match e {
-        Expr::Like(like) => like.pattern.exists(is_escaped),
-        _ => Ok(false),
-    })
 }
 
 /// DataFusion [`TableProvider`] for a `.protium` file.
@@ -224,13 +209,13 @@ impl ProtiumTableProvider {
         })
     }
 
-    /// Statistics where only `columns` are known. The size is the encoded size of these
-    /// columns. DataFusion uses it to estimate costs, so it need not be the size in
-    /// memory.
+    /// Statistics where only `columns` are known. The size is about what these columns need
+    /// in memory, by which DataFusion chooses how to join.
     fn statistics_of(&self, columns: impl Iterator<Item = usize>) -> Statistics {
         let schema = self.metadata.schema();
         let mut column_statistics = vec![ColumnStatistics::new_unknown(); schema.columns.len()];
-        let mut names = Vec::new();
+        let mut row_size = 0;
+        let mut parts = Vec::new();
         for column in columns {
             let spec = &schema.columns[column];
             let stats = self.pruning_stats.column_stats(&spec.name);
@@ -240,18 +225,37 @@ impl ProtiumTableProvider {
                 stats.as_deref(),
                 self.stripe_count,
             );
-            names.push(spec.name.as_str());
+            let data_type = self.arrow_schema.field(column).data_type();
+            let width = data_type.primitive_width();
+            let has_length = width.is_none() && *data_type != DataType::Boolean;
+            // An offset for every text or list.
+            row_size += width.unwrap_or(if has_length { 4 } else { 0 }) as u64;
+            parts.push((&spec.name, has_length));
         }
         let bytes = || -> crate::Result<u64> {
             let file = File::open(&self.path)?;
             let mut reader = crate::ProtiumReader::from_metadata(file, self.metadata.clone())?;
-            let sizes = names.iter().map(|name| reader.column_bytes(name));
-            let columns: u64 = sizes.sum::<crate::Result<u64>>()?;
-            Ok(columns + reader.group_bytes())
+            let mut bytes = self.total_rows * row_size;
+            for (name, has_length) in &parts {
+                // This also reads where the column is. While the threads of the scan start, it
+                // would take longer.
+                let encoded = reader.column_bytes(name)?;
+                // The file does not say how long texts and lists are: at least as long as what
+                // it has of them.
+                if *has_length {
+                    bytes += encoded;
+                }
+            }
+            Ok(bytes)
+        };
+        let rows = match self.total_rows as usize {
+            // DataFusion 56 takes 0 for the sum of a constant over no rows, which is null.
+            0 => Precision::Inexact(0),
+            rows => Precision::Exact(rows),
         };
         Statistics {
-            num_rows: Precision::Exact(self.total_rows as usize),
-            total_byte_size: bytes().map_or(Precision::Absent, |b| Precision::Exact(b as usize)),
+            num_rows: rows,
+            total_byte_size: bytes().map_or(Precision::Absent, |b| Precision::Inexact(b as usize)),
             column_statistics,
         }
     }
@@ -313,10 +317,6 @@ impl ProtiumTableProvider {
 
 #[async_trait]
 impl TableProvider for ProtiumTableProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.arrow_schema)
     }
@@ -336,7 +336,7 @@ impl TableProvider for ProtiumTableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -361,15 +361,18 @@ impl TableProvider for ProtiumTableProvider {
         // Column names without a table, as in the filters.
         let names = DFSchema::try_from(table.as_ref().clone())?;
         for filter in filters {
-            let has_escaped_pattern = has_escaped_pattern(filter)?;
-            let Ok(filter) = create_physical_expr(filter, &names, state.execution_props()) else {
+            let context = PhysicalPlanningContext::default();
+            let filter = create_physical_expr(filter, &names, state.execution_props(), &context);
+            let Ok(filter) = filter else {
                 continue;
             };
             conditions.extend(Condition::new(Arc::clone(&filter), table));
-            if has_escaped_pattern {
+            if !pruning::conversions_keep_order(&filter, table)? {
                 continue;
             }
-            let can_match = PruningPredicate::try_new(filter, Arc::clone(table))
+            let can_match = PruningPredicateBuilder::new()
+                .with_file_schema(Arc::clone(table))
+                .try_build(filter)
                 .and_then(|predicate| predicate.prune(&self.pruning_stats));
             if let Ok(can_match) = can_match {
                 for (keep, can_match) in keep.iter_mut().zip(can_match) {
@@ -419,9 +422,7 @@ impl TableProvider for ProtiumTableProvider {
     /// Return the statistics of all columns.
     ///
     /// - `num_rows`: `Exact` — sum of per-stripe row counts from the footer.
-    /// - `total_byte_size`: `Exact` — total on-disk encoded (compressed) size
-    ///   across all columns and stripes.  This is the compressed size; DataFusion
-    ///   uses it for cost estimation only, so the approximation is acceptable.
+    /// - `total_byte_size`: `Inexact` — about what the columns need in memory.
     /// - Per-column `min_value` / `max_value`: `Exact` when all stripes have
     ///   stats for that column; `Absent` if any stripe is missing stats.
     /// - Per-column `null_count`: same rule as min/max.
@@ -566,6 +567,7 @@ fn build_column_statistics(
         min_value,
         sum_value: Precision::Absent,
         distinct_count: Precision::Absent,
+        byte_size: Precision::Absent,
     }
 }
 

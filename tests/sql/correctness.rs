@@ -920,8 +920,8 @@ fn nullable_utf8_count_distinct() {
 
 // ── test 14: Struct round-trip, field access via Arrow ─────────────────────
 //
-// DataFusion 47 struct-field access syntax:
-//   person['name']  — subscript notation (works in DF 47)
+// DataFusion struct-field access syntax:
+//   person['name']  — subscript notation
 //   person.name     — dot notation (may or may not work depending on quoting)
 // We verify the struct array directly after SELECT *, then use subscript in test 15.
 
@@ -991,7 +991,7 @@ fn struct_roundtrip_field_access() {
 
 // ── test 15: Struct — SQL subscript-notation field access ──────────────────
 //
-// DataFusion 47 field access confirmed: `column_name['field_name']` syntax works.
+// The syntax `column_name['field_name']` works.
 // Dot notation `column_name.field_name` also works but the result column is named
 // differently. We use subscript here as it's unambiguous.
 
@@ -1026,7 +1026,7 @@ fn struct_sql_field_projection() {
     w.finish().unwrap();
 
     tokio_run!(async {
-        // DataFusion 47: subscript notation extracts struct field as a scalar column.
+        // Subscript notation extracts a struct field as a scalar column.
         let batches = run_sql(tmp.path(), "SELECT person['name'] FROM t").await;
         let got = collect_str(&batches);
         assert_eq!(
@@ -1769,5 +1769,36 @@ fn multistripe_per_stripe_values() {
             vec![100, 200, 300, 400],
             "multistripe values in order"
         );
+    });
+}
+
+/// Rows of an outer join without a partner have no UUID, whichever side has them.
+#[test]
+fn outer_joins_with_uuids() {
+    let encodings = protium::schema::encodings::default_encodings(&LogicalType::Uuid);
+    let schema = Schema::new(vec![
+        ColumnSpec::primitive("id", protium::core::coder::DataType::I64, int_pipe()),
+        ColumnSpec::new("u", LogicalType::Uuid, encodings),
+    ]);
+    let tmp = NamedTempFile::new().unwrap();
+    let registry = CoderRegistry::default();
+    let mut w = ProtiumWriter::new(tmp.reopen().unwrap(), schema, &registry).unwrap();
+    let ids = LogicalColumn::Primitive(ColumnData::I64((0..100).collect()));
+    w.write_column("id", ids).unwrap();
+    w.write_column("u", LogicalColumn::Uuid((0..100).collect()))
+        .unwrap();
+    w.finish().unwrap();
+
+    tokio_run!(async {
+        for (join, a, b) in [("LEFT", 100, 25), ("RIGHT", 25, 100), ("FULL", 100, 100)] {
+            let on = "a.id = b.id * 4";
+            let query = format!("SELECT count(a.u), count(b.u) FROM t a {join} JOIN t b ON {on}");
+            let batches = run_sql(tmp.path(), &query).await;
+            let count = |column: usize| {
+                let counts = batches[0].column(column).as_any();
+                counts.downcast_ref::<Int64Array>().unwrap().value(0)
+            };
+            assert_eq!((count(0), count(1)), (a, b), "{join}");
+        }
     });
 }

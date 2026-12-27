@@ -17,6 +17,7 @@ use std::sync::Arc;
 use arrow::array::Int64Array;
 use datafusion::catalog::TableProvider;
 use datafusion::common::stats::Precision;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::prelude::SessionContext;
 use protium::sql::ProtiumTableProvider;
 use protium::{
@@ -188,10 +189,10 @@ fn statistics_on_known_fixture() {
         "num_rows should be Exact(5)"
     );
 
-    // total_byte_size must be Exact and > 0.
+    // The size in memory, not the one in the file.
     assert!(
-        matches!(stats.total_byte_size, Precision::Exact(n) if n > 0),
-        "total_byte_size should be Exact > 0, got {:?}",
+        matches!(stats.total_byte_size, Precision::Inexact(n) if n >= 5 * 8),
+        "total_byte_size should be at least 8 bytes per row, got {:?}",
         stats.total_byte_size,
     );
 
@@ -441,12 +442,14 @@ fn protium_exec_statistics() {
         // Get the scan plan with projection [1] (score column only).
         let state = ctx.state();
         let plan = provider
-            .scan(&state, Some(&vec![1usize]), &[], None)
+            .scan(&state, Some(&[1usize]), &[], None)
             .await
             .expect("scan");
 
-        // The ExecutionPlan::statistics() should report projected statistics.
-        let exec_stats = plan.statistics().expect("exec statistics");
+        // The scan reports the statistics of the projected columns.
+        let context = StatisticsContext::new();
+        let exec_stats = context.compute(plan.as_ref(), &StatisticsArgs::new());
+        let exec_stats = exec_stats.expect("exec statistics");
         // num_rows is still the full file count (same regardless of projection).
         assert_eq!(
             exec_stats.num_rows,

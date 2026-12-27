@@ -748,7 +748,7 @@ fn main() {
     writeln!(&mut report, "- Timing: median of 3 repeated identical SQL executions on the same in-process connection/context.").unwrap();
     writeln!(
         &mut report,
-        "- Protium engine: DataFusion 47 via `ProtiumTableProvider`; tokio multi-thread runtime."
+        "- Protium engine: DataFusion via `ProtiumTableProvider`; tokio multi-thread runtime."
     )
     .unwrap();
     writeln!(&mut report, "- Round-trip verification: Protium file round-trip is asserted at write time (ProtiumWriter → ProtiumReader → column equality) before timing starts.").unwrap();

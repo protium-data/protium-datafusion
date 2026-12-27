@@ -12,8 +12,9 @@ use arrow::array::{Array, Int64Array, StringArray};
 use datafusion::catalog::TableProvider;
 use datafusion::common::DFSchema;
 use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::physical_expr::create_physical_expr;
-use datafusion::physical_optimizer::pruning::PruningPredicate;
+use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::prelude::{SessionContext, col, lit};
 use protium::sql::{ProtiumExec, ProtiumTableProvider};
 use protium::{
@@ -162,10 +163,7 @@ async fn stripes_read(path: &Path, filter: Expr) -> Vec<usize> {
     let plan = TableProvider::scan(&provider, &state, None, &[filter], None)
         .await
         .expect("scan");
-    let exec = plan
-        .as_any()
-        .downcast_ref::<ProtiumExec>()
-        .expect("ProtiumExec");
+    let exec = plan.downcast_ref::<ProtiumExec>().expect("ProtiumExec");
     exec.stripes().to_vec()
 }
 
@@ -554,8 +552,10 @@ fn filter_t8_mixed_predicate() {
     let exec_props = datafusion::execution::context::ExecutionProps::new();
     // Test the string equality filter alone.
     let filter_s = col("s").eq(lit("x"));
-    let phys = create_physical_expr(&filter_s, &df_schema, &exec_props).expect("phys");
-    let pp = PruningPredicate::try_new(phys, Arc::clone(arrow_schema)).expect("PP");
+    let context = PhysicalPlanningContext::default();
+    let phys = create_physical_expr(&filter_s, &df_schema, &exec_props, &context);
+    let builder = PruningPredicateBuilder::new().with_file_schema(Arc::clone(arrow_schema));
+    let pp = builder.try_build(phys.expect("phys")).expect("PP");
     let keep = pp.prune(stats).expect("prune");
     // stripe 0: no 'x' → false; stripe 1: has 'x' → true; stripe 2: no 'x' → false
     assert_eq!(keep, vec![false, true, false], "equality prune on 's'");
@@ -956,7 +956,7 @@ async fn scanned_stripes(path: &Path, query: &str) -> Vec<usize> {
     let df = ctx.sql(query).await.expect("sql");
     let mut plan = df.create_physical_plan().await.expect("plan");
     loop {
-        if let Some(exec) = plan.as_any().downcast_ref::<ProtiumExec>() {
+        if let Some(exec) = plan.downcast_ref::<ProtiumExec>() {
             return exec.stripes().to_vec();
         }
         let child = Arc::clone(plan.children().first().expect("scan below"));

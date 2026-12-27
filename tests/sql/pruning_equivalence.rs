@@ -79,7 +79,8 @@ fn dictionary(inner: LogicalType) -> LogicalType {
 /// `b`: nullable booleans. `c`: booleans. `g`: nullable 16-bit floats. `i`: nullable
 /// UUIDs. `j`: dictionary UUIDs. `l`: times of day. `m`: durations. `o`: decimals.
 /// `p`: decimals with 256 bits. `q`: dates in days. `r`: nullable dates in milliseconds.
-/// `u`: nullable times with a time zone.
+/// `u`: nullable times with a time zone. `z`: mostly distinct floats, with a Bloom filter
+/// and at most one of the two zeros in a stripe.
 fn schema() -> Schema {
     let floats = vec![CoderSpec::new("gorilla"), CoderSpec::new("zstd")];
     let bytes = vec![CoderSpec::new("zstd")];
@@ -163,6 +164,7 @@ fn schema() -> Schema {
                 timezone: Some("UTC".into()),
             }),
         ),
+        with_defaults("z", prim(DataType::F64)),
     ])
 }
 
@@ -181,6 +183,9 @@ const WIDE: i128 = 10i128.pow(25);
 
 /// Milliseconds in a day.
 const DAY_MS: i64 = 86_400_000;
+
+/// Microseconds in seven hours. The times of a stripe are on several days.
+const SEVEN_HOURS_US: i64 = 25_200_000_000;
 
 /// A number that needs 17 digits, such as -125.61538461538461. It grows with `v`.
 fn average(v: i64) -> f64 {
@@ -312,9 +317,18 @@ fn stripe_columns(rng: &mut Rng, stripe: i64, rows: usize) -> Vec<(&'static str,
         (
             "u",
             nulls(LogicalColumn::Datetime {
-                values: draw(present_rows),
+                values: draw(present_rows)
+                    .iter()
+                    .map(|v| v * SEVEN_HOURS_US)
+                    .collect(),
             }),
         ),
+        ("z", {
+            let zero = [0.0, -0.0, 1.0][stripe as usize % 3];
+            let mut values = vec![zero];
+            values.extend((1..rows).map(|_| rng.range(-500, 1500) as f64 + 0.5));
+            LogicalColumn::Primitive(ColumnData::F64(values))
+        }),
     ];
     let mut columns = vec![
         (
@@ -363,7 +377,7 @@ fn write(path: &Path, seed: u64, pruning: bool) {
         .unwrap()
         .with_page_rows(40);
     w = if pruning {
-        w.with_bloom_filters(&["h"]).unwrap()
+        w.with_bloom_filters(&["h", "z"]).unwrap()
     } else {
         w.with_stats_disabled().with_filters_disabled()
     };
@@ -393,7 +407,10 @@ fn predicate(rng: &mut Rng) -> String {
         "m" => format!("arrow_cast({v}, 'Duration(Microsecond)')"),
         "q" => format!("arrow_cast(arrow_cast({v}, 'Int32'), 'Date32')"),
         "r" => format!("arrow_cast({}, 'Date64')", v * DAY_MS),
-        "u" => format!("arrow_cast({v}, 'Timestamp(Microsecond, Some(\"UTC\"))')"),
+        "u" => format!(
+            "arrow_cast({}, 'Timestamp(Microsecond, Some(\"UTC\"))')",
+            v * SEVEN_HOURS_US
+        ),
         "o" => format!(
             "arrow_cast('{}.00', 'Decimal128(30, 2)')",
             (v as i128 - 10) * WIDE / 100
@@ -405,9 +422,39 @@ fn predicate(rng: &mut Rng) -> String {
     };
     let typed = rng.pick(&["g", "i", "j", "l", "m", "o", "p", "q", "r", "u"]);
     let pattern = rng.pick(&["v1%", "v_5", "%5", "v05", "v0%z", "%"]);
-    match rng.range(0, 48) {
+    let day = format!("'1970-01-{:02}'", v.clamp(1, 28));
+    match rng.range(0, 67) {
         46 => format!("s {not}LIKE '{pattern}'"),
         47 => format!("d {not}LIKE '{pattern}'"),
+        // DataFusion converts the values of the column for these.
+        48 => format!("{} {op} {v}.5", rng.pick(&["n", "h", "k", "g"])),
+        49 => format!("{} {op} '{v}'", rng.pick(&["n", "h", "k", "f", "x"])),
+        50 => format!("{}::text {op} '{v}'", rng.pick(&["n", "h", "k", "f"])),
+        51 => format!(
+            "TRY_CAST({} AS TINYINT) {op} {v}",
+            rng.pick(&["h", "f", "x"])
+        ),
+        52 => format!(
+            "{} {not}IN (X'{:032x}', X'{:032x}')",
+            rng.pick(&["i", "j"]),
+            uuid(v),
+            uuid(w)
+        ),
+        53 => format!("{}::date {op} {day}", rng.pick(&["q", "r", "u"])),
+        54 => format!("{}::timestamp {op} {day}", rng.pick(&["q", "r", "u"])),
+        55 => format!("date_part('day', {}) {op} {v}", rng.pick(&["q", "r"])),
+        56 => format!("date_trunc('week', r) {op} {day}"),
+        57 => format!("floor({}) {op} {v}", rng.pick(&["f", "x"])),
+        58 => format!("-{} {op} {}", rng.pick(&["n", "h", "x"]), -v),
+        59 => format!("{not}starts_with({}, 'v1')", rng.pick(&["s", "d"])),
+        // These do not keep the order of the values.
+        60 => format!("u::time {op} '{:02}:00'", v.max(0)),
+        61 => format!("{}::boolean {op} {truth}", rng.pick(&["n", "h", "f"])),
+        62 => format!("TRY_CAST(p AS BIGINT) {op} {}", v % 10 * 10i64.pow(18)),
+        63 => format!("(n IS {not}DISTINCT FROM {v})"),
+        64 => format!("z {op} {}", rng.pick(&["0.0", "-0.0"])),
+        65 => format!("z {op} {v}.5"),
+        66 => format!("z {not}IN ({v}.5, {})", rng.pick(&["0.0", "-0.0"])),
         25..36 => format!("{typed} {op} {}", literal(typed, v)),
         36..45 => format!(
             "{typed} {not}IN ({}, {})",
@@ -485,7 +532,7 @@ async fn copy_into_memory(ctx: &SessionContext, table: &str) -> Vec<RecordBatch>
 
 /// How many pages the scan of a plan left out after it was executed.
 fn pages_skipped(plan: &Arc<dyn ExecutionPlan>) -> usize {
-    match plan.as_any().downcast_ref::<ProtiumExec>() {
+    match plan.downcast_ref::<ProtiumExec>() {
         Some(scan) => {
             let metrics = scan.metrics().unwrap();
             let skipped = metrics.sum_by_name("pages_skipped");
@@ -593,58 +640,62 @@ fn pages_without_a_match_of_an_escaped_pattern_are_left_out() {
 
 #[test]
 fn pruned_and_unpruned_queries_agree() {
+    std::thread::scope(|scope| {
+        for seed in 0..8 {
+            scope.spawn(move || compare_queries(seed));
+        }
+    });
+}
+
+fn compare_queries(seed: u64) {
     let runtime = runtime();
     let dir = TempDir::new().unwrap();
-    for seed in 0..8 {
-        let (pruned, full) = (
-            dir.path().join("pruned.protium"),
-            dir.path().join("full.protium"),
-        );
-        write(&pruned, seed, true);
-        write(&full, seed, false);
-        let ctx = SessionContext::new();
-        for (name, path) in [("pruned", &pruned), ("full_scan", &full)] {
-            let table = ProtiumTableProvider::try_new(path).unwrap();
-            ctx.register_table(name, Arc::new(table)).unwrap();
-        }
-        runtime.block_on(copy_into_memory(&ctx, "full_scan"));
+    let (pruned, full) = (
+        dir.path().join("pruned.protium"),
+        dir.path().join("full.protium"),
+    );
+    write(&pruned, seed, true);
+    write(&full, seed, false);
+    let ctx = SessionContext::new();
+    for (name, path) in [("pruned", &pruned), ("full_scan", &full)] {
+        let table = ProtiumTableProvider::try_new(path).unwrap();
+        ctx.register_table(name, Arc::new(table)).unwrap();
+    }
+    runtime.block_on(copy_into_memory(&ctx, "full_scan"));
 
-        let mut rng = Rng(1000 + seed);
-        let mut queries: Vec<String> = (0..60)
-            .map(|_| {
-                let (a, b) = (predicate(&mut rng), predicate(&mut rng));
-                let filter = match rng.range(0, 5) {
-                    0 => format!("{a} AND {b}"),
-                    1 => format!("{a} OR {b}"),
-                    2 => format!("{a} AND {b} AND h < {}", rng.range(0, 40)),
-                    _ => a,
-                };
-                let columns = rng.pick(&["*", "h, s, d", "f, n, e, b", "k", "count(*)"]);
-                format!("SELECT {columns} FROM t WHERE {filter}")
-            })
-            .collect();
-        queries.push(
-            "SELECT min(f), max(f), min(x), max(x), min(n), max(n), min(s), max(s) FROM t".into(),
-        );
-        queries.push("SELECT count(*), count(n), count(k), count(e), min(e), max(e) FROM t".into());
-        queries
-            .push("SELECT min(g), max(g), count(g), min(l), max(l), min(m), max(m) FROM t".into());
-        queries.push("SELECT min(o), max(o), min(p), max(p), count(i) FROM t".into());
-        queries
-            .push("SELECT min(q), max(q), min(r), max(r), count(r), min(u), max(u) FROM t".into());
-        queries.push("SELECT min(b), max(b), count(b), min(c), max(c) FROM t".into());
+    let mut rng = Rng(1000 + seed);
+    let mut queries: Vec<String> = (0..75)
+        .map(|_| {
+            let (a, b) = (predicate(&mut rng), predicate(&mut rng));
+            let filter = match rng.range(0, 5) {
+                0 => format!("{a} AND {b}"),
+                1 => format!("{a} OR {b}"),
+                2 => format!("{a} AND {b} AND h < {}", rng.range(0, 40)),
+                _ => a,
+            };
+            let columns = rng.pick(&["*", "h, s, d", "f, n, e, b", "k", "count(*)"]);
+            format!("SELECT {columns} FROM t WHERE {filter}")
+        })
+        .collect();
+    queries.push(
+        "SELECT min(f), max(f), min(x), max(x), min(n), max(n), min(s), max(s) FROM t".into(),
+    );
+    queries.push("SELECT count(*), count(n), count(k), count(e), min(e), max(e) FROM t".into());
+    queries.push("SELECT min(g), max(g), count(g), min(l), max(l), min(m), max(m) FROM t".into());
+    queries.push("SELECT min(o), max(o), min(p), max(p), count(i) FROM t".into());
+    queries.push("SELECT min(q), max(q), min(r), max(r), count(r), min(u), max(u) FROM t".into());
+    queries.push("SELECT min(b), max(b), count(b), min(c), max(c) FROM t".into());
 
-        for query in &queries {
-            let on = |table: &str| query.replace("FROM t", &format!("FROM {table}"));
-            let (with, without, expected) = runtime.block_on(async {
-                (
-                    rows(&ctx, &on("pruned")).await,
-                    rows(&ctx, &on("full_scan")).await,
-                    rows(&ctx, &on("in_memory")).await,
-                )
-            });
-            assert_eq!(with, expected, "seed {seed}: {query}");
-            assert_eq!(without, expected, "seed {seed}: {query}");
-        }
+    for query in &queries {
+        let on = |table: &str| query.replace("FROM t", &format!("FROM {table}"));
+        let (with, without, expected) = runtime.block_on(async {
+            (
+                rows(&ctx, &on("pruned")).await,
+                rows(&ctx, &on("full_scan")).await,
+                rows(&ctx, &on("in_memory")).await,
+            )
+        });
+        assert_eq!(with, expected, "seed {seed}: {query}");
+        assert_eq!(without, expected, "seed {seed}: {query}");
     }
 }

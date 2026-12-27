@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use ::datafusion::error::{DataFusionError, Result as DfResult};
 use ::datafusion::physical_expr::PhysicalExpr;
-use ::datafusion::physical_expr::utils::{collect_columns, reassign_predicate_columns};
+use ::datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, DictionaryArray, UInt32Array,
 };
@@ -45,10 +45,14 @@ impl Condition {
         columns.sort_unstable();
         let schema = Arc::new(table.project(&columns)?);
         Ok(Self {
-            expression: reassign_predicate_columns(expression, &schema, false)?,
+            expression: reassign_expr_columns(expression, &schema)?,
             columns,
             schema,
         })
+    }
+
+    pub(super) fn expression(&self) -> &Arc<dyn PhysicalExpr> {
+        &self.expression
     }
 
     pub(super) fn columns(&self) -> &[usize] {

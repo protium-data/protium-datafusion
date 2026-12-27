@@ -5,7 +5,6 @@
 //! one before has been taken. So the number of threads and the memory do not depend on how
 //! many stripes a file has, and a query with a limit stops early.
 
-use std::any::Any;
 use std::fmt;
 use std::fs::File;
 use std::ops::Range;
@@ -15,13 +14,17 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use ::datafusion::common::Statistics;
+use ::datafusion::common::tree_node::TreeNodeRecursion;
 use ::datafusion::error::{DataFusionError, Result as DfResult};
 use ::datafusion::execution::{RecordBatchStream, TaskContext};
-use ::datafusion::physical_expr::{EquivalenceProperties, Partitioning};
-use ::datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use ::datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use ::datafusion::physical_plan::execution_plan::{
+    Boundedness, EmissionType, apply_expression_roots,
+};
 use ::datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
+use ::datafusion::physical_plan::statistics::StatisticsArgs;
 use ::datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
@@ -55,8 +58,8 @@ pub struct ProtiumExec {
     limit: Option<usize>,
     /// Pages where no row meets these are left out.
     conditions: Vec<Condition>,
-    statistics: Statistics,
-    properties: PlanProperties,
+    statistics: Arc<Statistics>,
+    properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -68,16 +71,16 @@ impl ProtiumExec {
         path: PathBuf,
         metadata: FileMetadata,
         table: SchemaRef,
-        columns: Option<&Vec<usize>>,
+        columns: Option<&[usize]>,
         stripes: Vec<usize>,
         statistics: Statistics,
     ) -> DfResult<Self> {
-        let mut statistics = statistics.project(columns);
+        let mut statistics = statistics.project(columns.as_ref());
         if stripes.len() < metadata.stripes() {
             statistics = statistics.to_inexact();
         }
         let all = || (0..table.fields().len()).collect();
-        let columns = columns.map_or_else(all, Clone::clone);
+        let columns = columns.map_or_else(all, <[usize]>::to_vec);
         let schema = Arc::new(table.project(&columns)?);
         let properties = PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
@@ -95,8 +98,8 @@ impl ProtiumExec {
             stripes,
             limit: None,
             conditions: Vec::new(),
-            statistics,
-            properties,
+            statistics: Arc::new(statistics),
+            properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
         })
     }
@@ -106,7 +109,7 @@ impl ProtiumExec {
     pub(super) fn with_conditions(mut self, conditions: Vec<Condition>) -> Self {
         if !conditions.is_empty() {
             // The statistics also describe the rows that are left out.
-            self.statistics = self.statistics.to_inexact();
+            self.statistics = Arc::new(Arc::unwrap_or_clone(self.statistics).to_inexact());
         }
         self.conditions = conditions;
         self
@@ -137,9 +140,9 @@ impl ProtiumExec {
             }
         }
         partitions.push(start..self.stripes.len());
-        self.properties = self
-            .properties
-            .with_partitioning(Partitioning::UnknownPartitioning(partitions.len()));
+        let partitioning = Partitioning::UnknownPartitioning(partitions.len());
+        let properties = Arc::unwrap_or_clone(self.properties);
+        self.properties = Arc::new(properties.with_partitioning(partitioning));
         self.partitions = partitions;
         self
     }
@@ -183,16 +186,19 @@ impl ExecutionPlan for ProtiumExec {
         "ProtiumExec"
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn properties(&self) -> &PlanProperties {
+    fn properties(&self) -> &Arc<PlanProperties> {
         &self.properties
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        apply_expression_roots(self.conditions.iter().map(Condition::expression), f)
     }
 
     fn with_new_children(
@@ -211,8 +217,15 @@ impl ExecutionPlan for ProtiumExec {
     /// The statistics of the columns that are read. With an exact number of rows and exact
     /// minima and maxima, DataFusion answers `count(*)`, `min` and `max` without reading any
     /// data.
-    fn statistics(&self) -> DfResult<Statistics> {
-        Ok(self.statistics.clone())
+    fn statistics_from_inputs(
+        &self,
+        _: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> DfResult<Arc<Statistics>> {
+        Ok(match args.partition() {
+            Some(_) if self.partitions.len() > 1 => Arc::new(Statistics::new_unknown(&self.schema)),
+            _ => Arc::clone(&self.statistics),
+        })
     }
 
     /// `output_rows`, and how many stripes and pages were left out because of a filter.
