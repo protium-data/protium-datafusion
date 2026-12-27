@@ -4,36 +4,47 @@
 //! every partition reads its stripes one after the other: the next one when the batch of the
 //! one before has been taken. So the number of threads and the memory do not depend on how
 //! many stripes a file has, and a query with a limit stops early.
+//!
+//! Operators such as `ORDER BY` with a limit find out while the query runs which rows they do
+//! not need. The scan asks for that before it reads a stripe, and before every column of it.
 
 use std::fmt;
-use std::fs::File;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use ::datafusion::common::Statistics;
+use ::datafusion::common::config::ConfigOptions;
 use ::datafusion::common::tree_node::TreeNodeRecursion;
 use ::datafusion::error::{DataFusionError, Result as DfResult};
-use ::datafusion::execution::{RecordBatchStream, TaskContext};
-use ::datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use ::datafusion::execution::TaskContext;
+use ::datafusion::physical_expr::expressions::Column;
+use ::datafusion::physical_expr::utils::{conjunction_opt, reassign_expr_columns};
+use ::datafusion::physical_expr::{
+    EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr,
+};
 use ::datafusion::physical_plan::execution_plan::{
     Boundedness, EmissionType, apply_expression_roots,
 };
-use ::datafusion::physical_plan::metrics::{
-    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+use ::datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
+use ::datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use ::datafusion::physical_plan::statistics::StatisticsArgs;
 use ::datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
+    SortOrderPushdownResult,
 };
 use arrow::datatypes::SchemaRef;
-use arrow::record_batch::RecordBatch;
-use futures_core::Stream;
 
-use super::filter::{Condition, read_matches};
-use crate::core::file::{FileMetadata, ProtiumReader};
+use super::dynamic::{self, Best, DynamicFilter};
+use super::filter::Condition;
+use super::pruning::ProtiumPruningStatistics;
+use crate::core::file::FileMetadata;
+
+mod stream;
+
+use stream::{HeadStart, Stripes};
 
 /// Reads columns of a `.protium` file. See [`ProtiumTableProvider`](super::ProtiumTableProvider).
 ///
@@ -50,15 +61,24 @@ pub struct ProtiumExec {
     /// The columns to read, and their fields.
     columns: Vec<usize>,
     schema: SchemaRef,
-    /// The stripes to read: all others cannot have matching rows.
+    /// The stripes to read. The others cannot have matching rows, or a limit does not need them.
     stripes: Vec<usize>,
     /// Which of `stripes` every partition reads.
     partitions: Vec<Range<usize>>,
-    /// No partition returns more rows than this.
+    /// No partition returns more rows than this. There are no conditions then.
     limit: Option<usize>,
     /// Pages where no row meets these are left out.
     conditions: Vec<Condition>,
+    /// What the operators above need while the query runs.
+    dynamic_filter: Option<Arc<DynamicFilter>>,
+    /// The rows that an `ORDER BY` puts first.
+    best: Option<Best>,
+    /// How many rows an `ORDER BY` with `LIMIT` keeps, if that is known.
+    sort_limit: Option<usize>,
+    head_start: Arc<HeadStart>,
     statistics: Arc<Statistics>,
+    /// The statistics of the stripes.
+    pruning_stats: Arc<ProtiumPruningStatistics>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -66,7 +86,7 @@ pub struct ProtiumExec {
 impl ProtiumExec {
     /// Read `columns`, or all of them, from `stripes` of the file at `path`.
     ///
-    /// `metadata`, `table` and `statistics` are those of the whole file.
+    /// `metadata`, `table`, `statistics` and `pruning_stats` are those of the whole file.
     pub(super) fn new(
         path: PathBuf,
         metadata: FileMetadata,
@@ -74,6 +94,7 @@ impl ProtiumExec {
         columns: Option<&[usize]>,
         stripes: Vec<usize>,
         statistics: Statistics,
+        pruning_stats: Arc<ProtiumPruningStatistics>,
     ) -> DfResult<Self> {
         let mut statistics = statistics.project(columns.as_ref());
         if stripes.len() < metadata.stripes() {
@@ -98,7 +119,12 @@ impl ProtiumExec {
             stripes,
             limit: None,
             conditions: Vec::new(),
+            dynamic_filter: None,
+            best: None,
+            sort_limit: None,
+            head_start: Arc::default(),
             statistics: Arc::new(statistics),
+            pruning_stats,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -119,6 +145,19 @@ impl ProtiumExec {
     pub(super) fn with_limit(mut self, limit: Option<usize>) -> Self {
         self.limit = limit;
         self
+    }
+
+    /// Say that the next `ORDER BY` above the scan keeps this many rows.
+    pub(super) fn with_sort_limit(mut self, rows: usize) -> Self {
+        self.sort_limit = Some(rows);
+        self
+    }
+
+    /// Whether an operator can know after a page which rows it does not need. A sort does not
+    /// know that before it has as many rows as it keeps.
+    fn can_learn_from_a_page(&self) -> bool {
+        let page_rows = self.metadata.page_rows();
+        self.sort_limit.is_none_or(|limit| limit <= page_rows)
     }
 
     /// Divide the stripes among up to `count` partitions with about as many rows.
@@ -148,7 +187,7 @@ impl ProtiumExec {
     }
 
     /// The stripes that are read, counted from 0. Statistics and filters show that the
-    /// others have no matching rows.
+    /// others have no matching rows, or a limit does not need them.
     pub fn stripes(&self) -> &[usize] {
         &self.stripes
     }
@@ -170,12 +209,21 @@ impl DisplayAs for ProtiumExec {
             self.metadata.stripes(),
             self.partitions.len(),
         )?;
+        if let Some(best) = self.best {
+            let order = ["ASC", "DESC"][usize::from(best.is_largest)];
+            let name = self.table.field(best.column).name();
+            write!(f, ", stripe order={name} {order}")?;
+        }
         if let Some(limit) = self.limit {
             write!(f, ", limit={limit}")?;
         }
         for (i, condition) in self.conditions.iter().enumerate() {
             let before = if i == 0 { ", filter=" } else { " AND " };
             write!(f, "{before}{condition}")?;
+        }
+        if let Some(filter) = &self.dynamic_filter {
+            let before = [", filter=", " AND "][usize::from(!self.conditions.is_empty())];
+            write!(f, "{before}{filter}")?;
         }
         Ok(())
     }
@@ -198,7 +246,10 @@ impl ExecutionPlan for ProtiumExec {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
     ) -> DfResult<TreeNodeRecursion> {
-        apply_expression_roots(self.conditions.iter().map(Condition::expression), f)
+        let conditions = self.conditions.iter().map(Condition::expression);
+        // Operators do not fill in a filter that nobody has.
+        let filters = self.dynamic_filter.iter().map(|filter| filter.expression());
+        apply_expression_roots(conditions.chain(filters), f)
     }
 
     fn with_new_children(
@@ -212,6 +263,81 @@ impl ExecutionPlan for ProtiumExec {
                 "ProtiumExec has no children".into(),
             ))
         }
+    }
+
+    /// Without the filter: tasks of the run before could still change it.
+    fn reset_state(self: Arc<Self>) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let mut scan = Arc::unwrap_or_clone(self);
+        scan.dynamic_filter = None;
+        scan.head_start = Arc::default();
+        scan.metrics = ExecutionPlanMetricsSet::new();
+        Ok(Arc::new(scan))
+    }
+
+    /// Read those stripes first that have the first rows of an `ORDER BY`, as far as the
+    /// statistics tell. With a limit, they often rule out all others.
+    fn try_pushdown_sort(
+        &self,
+        order: &[PhysicalSortExpr],
+    ) -> DfResult<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+        let column = |e: &PhysicalSortExpr| e.expr.downcast_ref::<Column>().map(Column::index);
+        let Some((first, column)) = order.first().and_then(|e| Some((e, column(e)?))) else {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        };
+        // A limit without an order takes the first rows of the file.
+        if self.limit.is_some() || !self.can_learn_from_a_page() {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+        let best = Best {
+            column: self.columns[column],
+            is_largest: first.options.descending,
+        };
+        let mut scan = self.clone();
+        best.sort_stripes(&mut scan.stripes, &self.table, &self.pruning_stats);
+        // Every partition gets some of the best.
+        let count = self.partitions.len();
+        let sorted = std::mem::take(&mut scan.stripes);
+        scan.partitions.clear();
+        for partition in 0..count {
+            let start = scan.stripes.len();
+            let stripes = sorted.iter().skip(partition).step_by(count);
+            scan.stripes.extend(stripes);
+            scan.partitions.push(start..scan.stripes.len());
+        }
+        scan.best = Some(best);
+        let inner = Arc::new(scan);
+        Ok(SortOrderPushdownResult::Inexact { inner })
+    }
+
+    /// Take the filters that change while the query runs. The others came with `scan` already.
+    fn handle_child_pushdown_result(
+        &self,
+        phase: FilterPushdownPhase,
+        result: ChildPushdownResult,
+        config: &ConfigOptions,
+    ) -> DfResult<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        let filters = result.parent_filters.into_iter();
+        let filters: Vec<_> = filters.map(|parent| parent.filter).collect();
+        // Rows that do not meet them can be returned, so the operators must check them, too.
+        let answer = vec![PushedDown::No; filters.len()];
+        let answer = FilterPushdownPropagation::with_parent_pushdown_result(answer);
+        // A limit counts all rows. With the filters of joins, see `dynamic`, a query can hang.
+        let has_joins = config.optimizer.enable_join_dynamic_filter_pushdown;
+        if phase == FilterPushdownPhase::Pre || self.limit.is_some() || has_joins {
+            return Ok(answer);
+        }
+        let filters = filters.into_iter();
+        let filters = filters.filter(|filter| dynamic::is_usable(filter, &self.schema));
+        let filters = filters.map(|filter| reassign_expr_columns(filter, &self.table));
+        let Some(filter) = conjunction_opt(filters.collect::<DfResult<Vec<_>>>()?) else {
+            return Ok(answer);
+        };
+        let mut scan = self.clone();
+        scan.statistics = Arc::new(Arc::unwrap_or_clone(scan.statistics).to_inexact());
+        let (table, statistics) = (Arc::clone(&self.table), Arc::clone(&self.pruning_stats));
+        let filter = DynamicFilter::new(filter, self.best, table, statistics);
+        scan.dynamic_filter = Some(Arc::new(filter));
+        Ok(answer.with_updated_node(Arc::new(scan)))
     }
 
     /// The statistics of the columns that are read. With an exact number of rows and exact
@@ -244,86 +370,12 @@ impl ExecutionPlan for ProtiumExec {
                 self.partitions.len()
             )));
         };
-        let count = |name| MetricBuilder::new(&self.metrics).counter(name, partition);
         if partition == 0 {
-            count("stripes_skipped").add(self.metadata.stripes() - self.stripes.len());
+            let skipped = self.metadata.stripes() - self.stripes.len();
+            let count = MetricBuilder::new(&self.metrics).counter("stripes_skipped", partition);
+            count.add(skipped);
         }
-        Ok(Box::pin(Stripes {
-            next: stripes.clone(),
-            missing: self.limit.unwrap_or(usize::MAX),
-            output_rows: MetricBuilder::new(&self.metrics).output_rows(partition),
-            pages_skipped: count("pages_skipped"),
-            scan: self.clone(),
-        }))
-    }
-}
-
-/// The batches of a partition: one for every stripe.
-///
-/// A batch is read when it is asked for, on the thread that asks, like the other operators of
-/// DataFusion compute theirs.
-struct Stripes {
-    scan: ProtiumExec,
-    /// Where the stripes that are left are in `scan.stripes`.
-    next: Range<usize>,
-    /// How many rows the limit still allows.
-    missing: usize,
-    output_rows: Count,
-    pages_skipped: Count,
-}
-
-impl Stripes {
-    fn read(&mut self, stripe: usize) -> DfResult<RecordBatch> {
-        let scan = &self.scan;
-        let file = File::open(&scan.path)?;
-        let mut reader = ProtiumReader::from_metadata(file, scan.metadata.clone())
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let mut rows = scan.metadata.stripe_rows(stripe) as usize;
-        // The limit does not count rows that DataFusion removes later.
-        if scan.conditions.is_empty() {
-            rows = rows.min(self.missing);
-        }
-        let (batch, skipped) = read_matches(
-            &mut reader,
-            (stripe, rows),
-            &scan.conditions,
-            &scan.table,
-            &scan.columns,
-            &scan.schema,
-        )?;
-        if scan.conditions.is_empty() {
-            self.missing -= batch.num_rows();
-        }
-        self.output_rows.add(batch.num_rows());
-        self.pages_skipped.add(skipped);
-        Ok(batch)
-    }
-}
-
-impl Stream for Stripes {
-    type Item = DfResult<RecordBatch>;
-
-    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        while self.missing > 0
-            && let Some(i) = self.next.next()
-        {
-            let stripe = self.scan.stripes[i];
-            match self.read(stripe) {
-                Ok(batch) if batch.num_rows() == 0 => {}
-                Ok(batch) => return Poll::Ready(Some(Ok(batch))),
-                // A query can read several files.
-                Err(e) => {
-                    let file = format!("reading '{}'", self.scan.path.display());
-                    return Poll::Ready(Some(Err(e.context(file))));
-                }
-            }
-        }
-        Poll::Ready(None)
-    }
-}
-
-impl RecordBatchStream for Stripes {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.scan.schema)
+        let stripes = &self.stripes[stripes.clone()];
+        Ok(Box::pin(Stripes::new(self.clone(), partition, stripes)))
     }
 }

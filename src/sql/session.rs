@@ -7,6 +7,7 @@ mod correlated;
 mod functions;
 mod keys;
 mod order;
+mod partitions;
 mod refused;
 mod samples;
 mod set_operations;
@@ -32,11 +33,13 @@ use ::datafusion::physical_optimizer::optimizer::{
 };
 use ::datafusion::physical_plan::ExecutionPlan;
 use ::datafusion::physical_plan::aggregates::AggregateExec;
+use ::datafusion::physical_plan::sorts::sort::SortExec;
 use ::datafusion::prelude::{SessionConfig, SessionContext};
 
 use self::correlated::Decorrelate;
 use self::keys::{LeaveOutAddedGroups, RightKeys, WithRightKeys};
 use self::order::RightOrders;
+use self::partitions::FewerPartitions;
 use self::refused::{KeepOnError, SecondTry};
 use self::samples::Samples;
 use self::set_operations::{CountEqualRows, MarkOtherJoins, RefuseLostRows};
@@ -44,9 +47,10 @@ pub use self::statement::create_logical_plan;
 use self::totals::CompareTotals;
 use self::using::MergedColumns;
 use self::values::{RightConversions, RightValues};
+use super::exec::ProtiumExec;
 
-/// A session with this configuration in which DataFusion 56 gives fewer wrong answers. It avoids
-/// these errors:
+/// A session with this configuration in which DataFusion 56 gives fewer wrong answers, and
+/// [`ProtiumExec`](crate::sql::ProtiumExec) skips more. It avoids these errors:
 ///
 /// - If the result of a `GROUP BY` is joined and grouped again, a later `GROUP BY` or `ORDER BY`
 ///   ignores columns, `DISTINCT` does nothing, joins lose rows, and window functions count too few
@@ -72,6 +76,8 @@ use self::values::{RightConversions, RightValues};
 ///   false. This is an error. It still loses rows if several columns can be null.
 /// - A condition of a join is forgotten if one side of it becomes a constant, such as
 ///   `b.flag = (c.x IS NULL)` with `WHERE c.x > 0`.
+/// - Queries with several joins can wait for ever if a scan uses the filters of the joins. See
+///   <https://github.com/apache/datafusion/issues/28034>.
 /// - `ORDER BY` with `max`, `min` or `count` as a window function does not sort, and neither do some
 ///   joins of two sorted subqueries. See <https://github.com/apache/datafusion/issues/27422>
 ///   and <https://github.com/apache/datafusion/issues/25052>.
@@ -91,17 +97,25 @@ use self::values::{RightConversions, RightValues};
 /// - `path ~ 'C:\\'` finds paths without the backslash. See
 ///   <https://github.com/apache/datafusion/issues/26924>.
 ///
-/// For this it turns off the options `optimizer.enable_leaf_expression_pushdown`,
-/// `optimizer.enable_topk_aggregation`, `optimizer.enable_window_limits` and
-/// `sql_parser.map_string_types_to_utf8view`, turns on `sql_parser.collect_spans`, sets
-/// `execution.time_zone` to `+00:00` if it is not set, and changes the rules of the optimizer. Rules
-/// that you add to the session are not changed.
+/// For this it turns off the options `optimizer.enable_join_dynamic_filter_pushdown`,
+/// `optimizer.enable_leaf_expression_pushdown`, `optimizer.enable_topk_aggregation`,
+/// `optimizer.enable_window_limits` and `sql_parser.map_string_types_to_utf8view`, turns on
+/// `sql_parser.collect_spans`, sets `execution.time_zone` to `+00:00` if it is not set, and changes
+/// the rules of the optimizer. Rules that you add to the session are not changed.
 ///
 /// The first error is still there in `|>`, in `WITH … AS MATERIALIZED`, and in data frames:
 /// `DataFrame::aggregate` adds columns that do not depend on the others, and it can leave out one
 /// that is not used later. Write such a query in SQL, with a subquery in `FROM`.
+///
+/// Only without the filters of joins, `ORDER BY` with `LIMIT`, `min` and `max` tell a
+/// [`ProtiumExec`](crate::sql::ProtiumExec) while it reads which rows they still need.
+///
+/// With more than 16 CPUs, queries that read few rows have fewer partitions than there are CPUs,
+/// because that is faster. They have as many as you want if the option
+/// `execution.target_partitions` is another number than that of the CPUs.
 pub fn session_context(mut config: SessionConfig) -> SessionContext {
     let options = config.options_mut();
+    options.optimizer.enable_join_dynamic_filter_pushdown = false;
     options.optimizer.enable_leaf_expression_pushdown = false;
     options.optimizer.enable_topk_aggregation = false;
     options.optimizer.enable_window_limits = false;
@@ -121,7 +135,7 @@ pub fn session_context(mut config: SessionConfig) -> SessionContext {
         .with_analyzer_rules(analyzer_rules())
         .with_optimizer_rules(logical_rules())
         .with_physical_optimizer_rules(physical_rules())
-        .with_query_planner(Arc::new(SecondTry))
+        .with_query_planner(Arc::new(FewerPartitions::new(SecondTry)))
         .build();
     SessionContext::new_with_state(state)
 }
@@ -275,7 +289,48 @@ fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     {
         rules.insert(place, Arc::new(RightOrders));
     }
+    // This rule asks the scans for the order of a sort.
+    if let Some(place) = rules.iter().position(|rule| rule.name() == "PushdownSort") {
+        rules.insert(place, Arc::new(TellLimits));
+    }
     rules
+}
+
+/// Tells every scan of a file how many rows the next sort above it keeps.
+#[derive(Debug)]
+struct TellLimits;
+
+impl PhysicalOptimizerRule for TellLimits {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _: &ConfigOptions,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        Ok(tell_limit(plan, None)?.data)
+    }
+
+    fn name(&self) -> &str {
+        "tell_limits"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+fn tell_limit(
+    plan: Arc<dyn ExecutionPlan>,
+    limit: Option<usize>,
+) -> DfResult<Transformed<Arc<dyn ExecutionPlan>>> {
+    if let (Some(scan), Some(limit)) = (plan.downcast_ref::<ProtiumExec>(), limit) {
+        let scan = scan.clone().with_sort_limit(limit);
+        return Ok(Transformed::yes(Arc::new(scan)));
+    }
+    let limit = match plan.is::<SortExec>() {
+        true => plan.fetch(),
+        false => limit,
+    };
+    plan.map_children(|child| tell_limit(child, limit))
 }
 
 /// Answers an aggregate from statistics only if they are its own.

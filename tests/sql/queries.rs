@@ -526,12 +526,29 @@ fn stripes_are_read_when_they_are_needed() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("runtime");
-    for (partitions, limit, read) in [(1, 25, 25), (1, 90, 90), (1, 1000, 90), (3, 7, 7)] {
+    for (partitions, limit, stripes) in [
+        (1, 25, 3),
+        (1, 90, 9),
+        (1, 1000, 9),
+        (3, 7, 1),
+        (3, 10, 1),
+        (3, 11, 2),
+    ] {
         let suffix = format!("LIMIT {limit}");
         let (scan, ids) = runtime.block_on(scan(&file, partitions, &suffix));
         assert_eq!(ids.len(), limit.min(90));
+        let exec = scan.downcast_ref::<ProtiumExec>();
+        assert_eq!(exec.expect("ProtiumExec").stripes().len(), stripes);
         let rows = scan.metrics().and_then(|metrics| metrics.output_rows());
         let rows = rows.expect("output_rows");
-        assert!((read..=read * partitions).contains(&rows), "{rows}");
+        // Every partition may read as many rows as the limit has.
+        let most = (limit * partitions).min(stripes * 10);
+        assert!((ids.len()..=most).contains(&rows), "{rows}");
+    }
+    // A filter can remove rows after the scan, so they do not count.
+    for filter in ["id % 10 = 9", "id >= 85", "id % 10 = 9 AND id > 40"] {
+        let suffix = format!("WHERE {filter} LIMIT 5");
+        let (_, ids) = runtime.block_on(scan(&file, 3, &suffix));
+        assert_eq!(ids.len(), 5, "{filter}");
     }
 }

@@ -2,6 +2,7 @@
 
 mod command;
 mod correctness;
+mod dynamic_filters;
 mod keys;
 mod orders;
 mod pruning_equivalence;

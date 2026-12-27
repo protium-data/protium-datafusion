@@ -61,6 +61,7 @@
 //! [`SessionContext`]: ::datafusion::prelude::SessionContext
 //! [`PruningPredicate`]: ::datafusion::physical_optimizer::pruning::PruningPredicate
 
+mod dynamic;
 pub mod exec;
 mod filter;
 pub mod pruning;
@@ -84,7 +85,6 @@ use ::datafusion::error::{DataFusionError, Result as DfResult};
 use ::datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use ::datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use ::datafusion::physical_expr::create_physical_expr;
-use ::datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use ::datafusion::physical_plan::ExecutionPlan;
 use arrow::datatypes::{DataType, SchemaRef};
 
@@ -126,7 +126,7 @@ pub struct ProtiumTableProvider {
     /// The statistics and filters of the columns, per stripe.
     /// Used in `scan()` to evaluate `PruningPredicate`s before constructing
     /// `ProtiumExec`, allowing us to skip stripes with no matching rows.
-    pruning_stats: ProtiumPruningStatistics,
+    pruning_stats: Arc<ProtiumPruningStatistics>,
     /// See [`file_statistics`](Self::file_statistics).
     file_statistics: OnceLock<Statistics>,
 }
@@ -204,7 +204,7 @@ impl ProtiumTableProvider {
             metadata,
             stripe_count,
             total_rows,
-            pruning_stats,
+            pruning_stats: Arc::new(pruning_stats),
             file_statistics: OnceLock::new(),
         })
     }
@@ -366,21 +366,26 @@ impl TableProvider for ProtiumTableProvider {
             let Ok(filter) = filter else {
                 continue;
             };
-            conditions.extend(Condition::new(Arc::clone(&filter), table));
-            if !pruning::conversions_keep_order(&filter, table)? {
-                continue;
-            }
-            let can_match = PruningPredicateBuilder::new()
-                .with_file_schema(Arc::clone(table))
-                .try_build(filter)
-                .and_then(|predicate| predicate.prune(&self.pruning_stats));
-            if let Ok(can_match) = can_match {
+            if let Some(can_match) = pruning::can_match(&filter, table, &self.pruning_stats) {
                 for (keep, can_match) in keep.iter_mut().zip(can_match) {
                     *keep &= can_match;
                 }
             }
+            conditions.extend(Condition::new(filter, table));
         }
-        let stripes = (0..self.stripe_count).filter(|&stripe| keep[stripe]);
+        let mut stripes: Vec<usize> = (0..self.stripe_count).filter(|&i| keep[i]).collect();
+
+        // DataFusion removes rows after the scan if there is a filter. Otherwise, the first
+        // stripes with enough rows will do.
+        let limit = limit.filter(|_| filters.is_empty());
+        if let Some(limit) = limit {
+            let mut rows = 0;
+            let enough = stripes.iter().position(|&stripe| {
+                rows += self.metadata.stripe_rows(stripe);
+                rows >= limit as u64
+            });
+            stripes.truncate(enough.map_or(stripes.len(), |last| last + 1));
+        }
 
         // Only the statistics of the columns that the query needs are read.
         let statistics = match projection {
@@ -392,8 +397,9 @@ impl TableProvider for ProtiumTableProvider {
             self.metadata.clone(),
             Arc::clone(table),
             projection,
-            stripes.collect(),
+            stripes,
             statistics,
+            Arc::clone(&self.pruning_stats),
         )?
         .with_conditions(self.in_best_order(conditions))
         .with_limit(limit)

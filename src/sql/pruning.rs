@@ -41,17 +41,33 @@ use arrow::array::{
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use arrow::datatypes::{DataType, Schema};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{Column, Result as DfResult, ScalarValue};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, NegativeExpr, TryCastExpr};
-use datafusion::physical_optimizer::pruning::PruningStatistics;
+use datafusion::physical_optimizer::pruning::{PruningPredicateBuilder, PruningStatistics};
 
 use crate::core::file::{FileMetadata, ProtiumReader};
 use crate::core::footer_stats::{bloom_keys, equality_leaf};
 use crate::core::schema::{DateUnit, LogicalType, TimeUnit};
 use crate::{ContainmentFilter, MinMaxValue, PhysicalColumnStats};
+
+/// Which stripes can have rows that meet a filter on the fields of `table`. `None` if the
+/// statistics cannot tell.
+pub(super) fn can_match(
+    filter: &Arc<dyn PhysicalExpr>,
+    table: &SchemaRef,
+    statistics: &ProtiumPruningStatistics,
+) -> Option<Vec<bool>> {
+    if !conversions_keep_order(filter, table).ok()? {
+        return None;
+    }
+    let predicate = PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(table))
+        .try_build(Arc::clone(filter));
+    predicate.and_then(|p| p.prune(statistics)).ok()
+}
 
 // ---------------------------------------------------------------------------
 // Conversions of columns
@@ -63,10 +79,7 @@ use crate::{ContainmentFilter, MinMaxValue, PhysicalColumnStats};
 ///
 /// `TRY_CAST` also makes nulls that the statistics do not count. And a minus sign does not change
 /// the smallest integer: there is no positive one that is so large.
-pub(super) fn conversions_keep_order(
-    filter: &Arc<dyn PhysicalExpr>,
-    table: &Schema,
-) -> DfResult<bool> {
+fn conversions_keep_order(filter: &Arc<dyn PhysicalExpr>, table: &Schema) -> DfResult<bool> {
     let changes_order = filter.exists(|e| {
         let Some(cast) = e.downcast_ref::<CastExpr>() else {
             return Ok(e.is::<TryCastExpr>() || e.is::<NegativeExpr>());
@@ -79,7 +92,7 @@ pub(super) fn conversions_keep_order(
 
 /// Conversions that are not listed may change the order, as that of a point in time to the time
 /// of the day does: 23:00 comes before 07:00 of the next day.
-fn keeps_order(from: &DataType, to: &DataType) -> bool {
+pub(super) fn keeps_order(from: &DataType, to: &DataType) -> bool {
     let is_utc = |zone: &Option<Arc<str>>| matches!(zone.as_deref(), None | Some("UTC" | "+00:00"));
     match (from, to) {
         (DataType::Dictionary(_, from), _) => keeps_order(from, to),
@@ -631,21 +644,15 @@ impl<'a> LeafSelection<'a> {
         self.build_array_for_type(&maxes)
     }
 
-    /// Extract per-stripe null_count values for the present/nullable leaf.
+    /// How many values are null in every stripe.
     fn null_counts(&self) -> Option<ArrayRef> {
         let (_, present_idx) = self.leaf_indices()?;
-        let present_idx = present_idx?;
-        let null_counts: Vec<Option<u64>> = self
-            .stripe_stats
-            .iter()
-            .map(|stripe_leaves| {
-                stripe_leaves
-                    .get(present_idx)
-                    .and_then(|leaf| leaf.null_count)
-            })
-            .collect();
-        let arr: UInt64Array = null_counts.into_iter().collect();
-        Some(Arc::new(arr))
+        let null_counts = self.stripe_stats.iter().map(|leaves| match present_idx {
+            Some(leaf) => leaves.get(leaf)?.null_count,
+            None => Some(0),
+        });
+        let null_counts: UInt64Array = null_counts.collect();
+        Some(Arc::new(null_counts))
     }
 
     /// Build an Arrow array from `MinMaxValue`s, choosing the right type
