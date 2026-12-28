@@ -12,11 +12,17 @@ env:
   CARGO_INCREMENTAL: 0
 jobs:
   test:
+    name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+        event:
+          - ${{ github.event_name }}
+        exclude:
+          - os: macos-latest
+            event: push
     steps:
       - uses: actions/checkout@v4
         with:
