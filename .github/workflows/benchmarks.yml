@@ -25,7 +25,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Compare with a full scan and check skipped pages and stripes
-        run: cargo test --locked --test sql -- pruning_equivalence pushdown::pruning benchmark::
+        run: |
+          cargo test --locked --test sql -- pruning_equivalence pushdown::pruning benchmark::
       - run: cargo bench --locked --bench sqlite_comparison_report
       - uses: actions/upload-artifact@v4
         with:
