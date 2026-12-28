@@ -10,14 +10,12 @@ to build and test the provider locally.
 
 ## Run a query
 
-The standalone provider is not on crates.io yet. Add these dependencies to your project's
-`Cargo.toml`. Cargo fetches both Protium crates from Git. Keep the two revisions together
-so the application and the provider use the same copy of `protium`.
+Add these dependencies to your project's `Cargo.toml`.
 
 ```toml
 [dependencies]
-protium = { git = "https://github.com/protium-data/protium.git", rev = "ff1ac88dbc06c3cadc870bad1d1c0a8cd796ae48", default-features = false, features = ["arrow"] }
-protium-datafusion = { git = "https://github.com/protium-data/protium-datafusion.git", rev = "1f1f81dc5835ab854e95c8f5250ea5a0110240b5" }
+protium = { version = "0.2", default-features = false, features = ["arrow"] }
+protium-datafusion = { version = "0.2" }
 datafusion = { version = "56", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tempfile = "3"

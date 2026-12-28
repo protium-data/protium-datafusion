@@ -26,10 +26,18 @@ Cargo fetches Protium automatically. To run the provider against a file, replace
 cargo run --locked --example datafusion_smoke -- table.protium
 ```
 
-To try a local provider in the [query example](README.md#run-a-query), replace the
-`protium-datafusion` line with `protium-datafusion = { path = "<checkout>" }`.
-Replace `<checkout>` with the directory containing the provider's `Cargo.toml`.
-Use the same `protium` revision as the local provider.
+The [query example](README.md#run-a-query) uses crates.io. To try the Git versions,
+replace both Protium dependencies in the example with this pair. Mixing sources can
+give the application and the provider different `Schema` types.
+
+```toml
+protium = { git = "https://github.com/protium-data/protium.git", rev = "ff1ac88dbc06c3cadc870bad1d1c0a8cd796ae48", default-features = false, features = ["arrow"] }
+protium-datafusion = { git = "https://github.com/protium-data/protium-datafusion.git", rev = "1f1f81dc5835ab854e95c8f5250ea5a0110240b5" }
+```
+
+To try a local provider, use `protium-datafusion = { path = "<checkout>" }` and
+copy the `protium` dependency from that checkout's `Cargo.toml`. Replace `<checkout>`
+with the directory containing the provider's `Cargo.toml`.
 
 To test changes to the core library too, add this section to the root `Cargo.toml` of
 the example. Replace `<checkout>` with the core library directory. The patch applies to
@@ -48,8 +56,8 @@ Record changes to Rust, Arrow, DataFusion and the public API in the [changelog](
 A change to the minimum Rust version or a breaking API change needs a minor release before 1.0.
 
 When updating Protium, update the lock file. Once the provider change lands on `main`,
-pin that commit in the [example](README.md#run-a-query) and copy its Protium source
-and revision from `Cargo.toml`. Run the example from a fresh project. Consumers resolve
+pin that commit in the Git example above and copy its Protium source and revision
+from `Cargo.toml`. Run the query from a fresh project. Consumers resolve
 dependencies without this repository's lock file.
 
 When updating Arrow or DataFusion, check the timestamp filter test

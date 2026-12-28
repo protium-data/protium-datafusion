@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 - 2026-12-28
 
-- The provider and the SQL example use the same revision of Protium 0.2.0.
+- The provider supports Protium 0.2.
   See the [migration guide](https://github.com/protium-data/protium/blob/main/RELEASES.md#moving-from-01-to-02)
   for the changes to the library and Arrow conversions.
 
