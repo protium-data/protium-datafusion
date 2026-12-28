@@ -4,6 +4,8 @@ Register a `.protium` file as a table in Apache DataFusion. Queries can skip str
 column statistics and filters. The provider reads columns on demand and skips pages that
 cannot contribute rows.
 
+See the [changelog](CHANGELOG.md) for breaking changes and version requirements.
+
 ## Build and test
 
 This crate uses Rust 1.95 or later, DataFusion 56 and Arrow 60. Cargo fetches a fixed
