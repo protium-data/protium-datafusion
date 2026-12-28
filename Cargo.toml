@@ -1,6 +1,6 @@
 [package]
 name = "protium-datafusion"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # DataFusion 56 needs it. The crate `protium` itself works with 1.88.
 rust-version = "1.95"
@@ -12,7 +12,7 @@ keywords = ["datafusion", "sql", "columnar", "arrow", "protium"]
 categories = ["database-implementations"]
 
 [dependencies]
-protium = { git = "https://github.com/protium-data/protium.git", rev = "a93f320ed9898a0dff466454ffeb27c3401a0c36", version = "0.1.0", default-features = false, features = ["arrow"] }
+protium = { git = "https://github.com/protium-data/protium.git", rev = "ff1ac88dbc06c3cadc870bad1d1c0a8cd796ae48", version = "0.2.0", default-features = false, features = ["arrow"] }
 arrow = { version = "60.2", default-features = false }
 async-trait = "0.1"
 # The hash of a schema in a catalog.

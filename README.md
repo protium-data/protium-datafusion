@@ -9,7 +9,7 @@ See the [changelog](CHANGELOG.md) for breaking changes and version requirements.
 ## Build and test
 
 This crate uses Rust 1.95 or later, DataFusion 56 and Arrow 60. Cargo fetches a fixed
-revision of [Protium](https://github.com/protium-data/protium) with the `arrow` feature.
+revision of [Protium](https://github.com/protium-data/protium) 0.2.0 with the `arrow` feature.
 
 ```bash
 cargo test --locked
@@ -23,7 +23,7 @@ To use this checkout in another project, add these dependencies. The example use
 
 ```toml
 [dependencies]
-protium = { git = "https://github.com/protium-data/protium.git", rev = "a93f320ed9898a0dff466454ffeb27c3401a0c36", default-features = false, features = ["arrow"] }
+protium = { git = "https://github.com/protium-data/protium.git", rev = "ff1ac88dbc06c3cadc870bad1d1c0a8cd796ae48", default-features = false, features = ["arrow"] }
 protium-datafusion = { path = "../protium-datafusion" }
 datafusion = { version = "56", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -71,9 +71,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Use `session_context` instead of `SessionContext::new_with_config`, and `create_logical_plan` instead
 of `SessionContext::sql`. DataFusion 56 has some errors that give wrong answers, and these functions
 avoid them: the first does not use the parts that have them, and the second corrects joins with
-`USING` and some forms of `ORDER BY`. The [command line guide](https://github.com/protium-data/protium/blob/a93f320ed9898a0dff466454ffeb27c3401a0c36/docs/CLI.md#queries-with-wrong-results)
+`USING` and some forms of `ORDER BY`. The [command line guide](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#queries-with-wrong-results)
 lists others that cannot be avoided in this way. It also says
-[which conditions can skip data](https://github.com/protium-data/protium/blob/a93f320ed9898a0dff466454ffeb27c3401a0c36/docs/CLI.md#why-queries-are-fast).
+[which conditions can skip data](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#why-queries-are-fast).
 
 In other sessions, `ORDER BY` with `LIMIT`, `min` and `max` read rows that they do not need. For them
 the option `optimizer.enable_join_dynamic_filter_pushdown` must be off: with it, queries with several
