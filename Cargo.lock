@@ -2119,8 +2119,8 @@ dependencies = [
 
 [[package]]
 name = "protium"
-version = "0.1.0"
-source = "git+https://github.com/protium-data/protium.git?rev=a93f320ed9898a0dff466454ffeb27c3401a0c36#a93f320ed9898a0dff466454ffeb27c3401a0c36"
+version = "0.2.0"
+source = "git+https://github.com/protium-data/protium.git?rev=ff1ac88dbc06c3cadc870bad1d1c0a8cd796ae48#ff1ac88dbc06c3cadc870bad1d1c0a8cd796ae48"
 dependencies = [
  "arrow",
  "blake3",
@@ -2142,7 +2142,7 @@ dependencies = [
 
 [[package]]
 name = "protium-datafusion"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arbitrary",
  "arbtest",

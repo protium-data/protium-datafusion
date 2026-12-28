@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (unreleased)
+
+- The provider and the SQL example use the same revision of Protium 0.2.0.
+  See the [migration guide](https://github.com/protium-data/protium/blob/main/RELEASES.md#moving-from-01-to-02)
+  for the changes to the library and Arrow conversions.
 
 - The SQL provider now lives in `protium-datafusion`. Replace `protium::sql` with
   `protium_datafusion` and remove the `datafusion` feature from `protium`.
