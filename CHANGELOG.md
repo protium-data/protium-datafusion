@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Keep decimal precision in tuple `IN` and `NOT IN` comparisons and decimal `RANGE` bounds.
+  Preserve unmatched rows in anti joins and grouping keys in piped aggregates.
+- Report an error for piped `RIGHT` and `FULL` joins with `USING` or `NATURAL` and for
+  `round` of a decimal multiplied by a floating point literal. Check both inputs of a
+  recursive `UNION` for nulls when several keys after the first can be null.
+
 ## 0.2.0 - 2026-12-28
 
 - The provider supports Protium 0.2.

@@ -58,11 +58,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Use `session_context` instead of `SessionContext::new_with_config`, and `create_logical_plan` instead
-of `SessionContext::sql`. DataFusion 56 has some errors that give wrong answers, and these functions
-avoid them: the first does not use the parts that have them, and the second corrects joins with
-`USING` and some forms of `ORDER BY`. The [command line guide](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#queries-with-wrong-results)
-lists others that cannot be avoided in this way. It also says
+Use `session_context` and `create_logical_plan` together. The session corrects errors in
+DataFusion 56, including decimal comparisons and filter placement. The planner handles
+`USING` joins, some forms of `ORDER BY` and grouped queries with `|>`. Some queries still
+need a rewrite. The [command line guide](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#queries-with-wrong-results)
+shows examples and explains
 [which conditions can skip data](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#why-queries-are-fast).
 
 In other sessions, `ORDER BY` with `LIMIT`, `min` and `max` read rows that they do not need. For them

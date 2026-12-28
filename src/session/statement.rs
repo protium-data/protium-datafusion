@@ -5,17 +5,18 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use ::datafusion::common::not_impl_datafusion_err;
 use ::datafusion::common::tree_node::{Transformed, TreeNode};
+use ::datafusion::common::{internal_datafusion_err, not_impl_datafusion_err};
 use ::datafusion::error::{DataFusionError, Result as DfResult};
 use ::datafusion::execution::SessionState;
 use ::datafusion::logical_expr::{AggregateUDF, DdlStatement, LogicalPlan};
 use ::datafusion::sql::parser::{CopyToSource, Statement};
 use ::datafusion::sql::sqlparser::ast::{
-    Distinct, Expr, GroupByExpr, Ident, OrderBy, OrderByExpr, OrderByKind, Query, Select,
-    SelectFlavor, SelectItem, SetExpr, TableFactor, Value, ValueWithSpan, VisitMut, VisitorMut,
-    WildcardAdditionalOptions,
+    Distinct, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, OrderBy, OrderByExpr,
+    OrderByKind, PipeOperator, Query, Select, SelectFlavor, SelectItem, SetExpr, TableFactor,
+    TableWithJoins, Value, ValueWithSpan, VisitMut, VisitorMut, WildcardAdditionalOptions,
 };
+use ::datafusion::sql::unparser::ast::SelectBuilder;
 
 use super::using::{
     Marker, WithTable, for_each_name, normalized, takes_names_from_outside, with_plain_names,
@@ -33,8 +34,10 @@ use super::using::{
 /// - `GROUP BY` with `ORDER BY 2` is an error if the second column is a calculation.
 /// - `FROM t` without `SELECT` has no columns.
 /// - `PREWHERE`, `CONNECT BY`, and `GROUP BY k GROUPING SETS (…)` are ignored. They are errors here.
+/// - A piped aggregate can drop keys from an earlier `GROUP BY`. A piped `RIGHT` or `FULL JOIN`
+///   with `USING` or `NATURAL` can lose keys, so write it in `FROM` instead.
 ///
-/// It does not change `|>`. Run the plan with
+/// Run the plan with
 /// [`SessionContext::execute_logical_plan`](::datafusion::prelude::SessionContext::execute_logical_plan):
 ///
 /// ```rust,no_run
@@ -298,8 +301,59 @@ impl VisitorMut for Changes<'_> {
     }
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<DataFusionError> {
-        self.change(&mut query.body, &mut query.order_by)
+        self.change(&mut query.body, &mut query.order_by)?;
+        for step in &query.pipe_operators {
+            if let PipeOperator::Join(join) = step
+                && let JoinOperator::Right(condition)
+                | JoinOperator::RightOuter(condition)
+                | JoinOperator::FullOuter(condition) = &join.join_operator
+                && matches!(
+                    condition,
+                    JoinConstraint::Using(_) | JoinConstraint::Natural
+                )
+            {
+                return ControlFlow::Break(not_impl_datafusion_err!(
+                    "A piped RIGHT or FULL JOIN with USING or NATURAL can lose keys. \
+                     Write the join in FROM instead"
+                ));
+            }
+        }
+        if let SetExpr::Select(select) = query.body.as_mut()
+            && !matches!(&select.group_by, GroupByExpr::Expressions(keys, _) if keys.is_empty())
+            && query
+                .pipe_operators
+                .iter()
+                .any(|op| matches!(op, PipeOperator::Aggregate { .. }))
+            && let Err(error) = group_in_subquery(select)
+        {
+            return ControlFlow::Break(error);
+        }
+        ControlFlow::Continue(())
     }
+}
+
+/// A piped aggregate uses keys from its input before the analyzer corrects them.
+/// A derived table goes through `RightKeys` during planning, so a second grouping
+/// keeps all its keys even when a join duplicated rows of the first group.
+fn group_in_subquery(select: &mut Select) -> DfResult<()> {
+    let outer = SelectBuilder::default()
+        .projection(vec![SelectItem::Wildcard(
+            WildcardAdditionalOptions::default(),
+        )])
+        .group_by(GroupByExpr::Expressions(vec![], vec![]))
+        .build()
+        .map_err(|error| internal_datafusion_err!("Cannot wrap grouped query: {error}"))?;
+    let inner = std::mem::replace(select, outer);
+    select.from.push(TableWithJoins {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(only(SetExpr::Select(Box::new(inner)))),
+            alias: None,
+            sample: None,
+        },
+        joins: vec![],
+    });
+    Ok(())
 }
 
 fn is_lateral(relation: &TableFactor) -> bool {

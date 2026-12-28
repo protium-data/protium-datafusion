@@ -17,7 +17,7 @@ use ::datafusion::logical_expr::{
 use ::datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use ::datafusion::optimizer::{AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerRule};
 
-use super::any_part;
+use super::functions::require_non_null;
 
 /// How many copies of a row are made at once.
 const CHUNK: i64 = 8192;
@@ -213,8 +213,8 @@ fn is_column(mut key: &Expr, column: &Column) -> bool {
 /// DataFusion numbers the different rows, and drops a new one if its number is not the largest so
 /// far. That happens after two rows with the same hash value. The one of a row with several texts
 /// does not depend on their order: `('x', 'a', 'b')` and `('x', 'b', 'a')` have the same. Nor does
-/// it for nulls, but nobody knows before whether a column has them: `(1, NULL, 2)` and
-/// `(1, 2, NULL)` still lose rows.
+/// it for nulls. The working table can mark even a constant as nullable, so check both inputs
+/// for actual nulls before DataFusion can discard a row.
 #[derive(Debug)]
 pub(super) struct RefuseLostRows;
 
@@ -224,27 +224,51 @@ impl AnalyzerRule for RefuseLostRows {
     }
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> DfResult<LogicalPlan> {
-        if any_part(&plan, can_lose_rows)? {
-            return plan_err!(
-                "UNION in a recursive query can lose rows if several columns are texts, or several \
-                 are true or false. Use UNION ALL, or arrow_cast(column, 'Utf8View') for all texts \
-                 if they are never null"
-            );
-        }
-        Ok(plan)
+        Ok(plan.transform_up_with_subqueries(check_union)?.data)
     }
 }
 
-fn can_lose_rows(plan: &LogicalPlan) -> bool {
-    let LogicalPlan::RecursiveQuery(query) = plan else {
-        return false;
+fn check_union(plan: LogicalPlan) -> DfResult<Transformed<LogicalPlan>> {
+    let LogicalPlan::RecursiveQuery(mut query) = plan else {
+        return Ok(Transformed::no(plan));
     };
-    // The order counts for numbers, times and views, and between the first column and the others.
+    if !query.is_distinct {
+        return Ok(Transformed::no(LogicalPlan::RecursiveQuery(query)));
+    }
     let ignores_order = |data_type: &&DataType| {
         !data_type.is_primitive() && !matches!(data_type, DataType::Utf8View | DataType::BinaryView)
     };
     let others = query.schema.fields().iter().skip(1);
+    let nullable = others.clone().filter(|field| field.is_nullable()).count();
     let others = others.map(|it| it.data_type()).filter(ignores_order);
     let (flags, texts): (Vec<_>, Vec<_>) = others.partition(|it| **it == DataType::Boolean);
-    query.is_distinct && (flags.len() > 1 || texts.len() > 1)
+    if flags.len() > 1 || texts.len() > 1 {
+        return plan_err!(
+            "UNION in a recursive query can lose rows if several columns are texts, or several \
+             are true or false. Use UNION ALL if the recursion stops without removing duplicates, \
+             or arrow_cast(column, 'Utf8View') for all texts if they are never null"
+        );
+    }
+    if nullable < 2 {
+        return Ok(Transformed::no(LogicalPlan::RecursiveQuery(query)));
+    }
+    query.static_term = check_nulls(query.static_term)?;
+    query.recursive_term = check_nulls(query.recursive_term)?;
+    Ok(Transformed::yes(LogicalPlan::RecursiveQuery(query)))
+}
+
+fn check_nulls(input: Arc<LogicalPlan>) -> DfResult<Arc<LogicalPlan>> {
+    let keys = input
+        .schema()
+        .iter()
+        .skip(1)
+        .filter(|(_, field)| field.is_nullable())
+        .map(|(table, field)| Expr::Column(Column::new(table.cloned(), field.name())).is_null());
+    let Some(has_null) = keys.reduce(Expr::or) else {
+        return Ok(input);
+    };
+    let plan = LogicalPlanBuilder::from(Arc::unwrap_or_clone(input))
+        .filter(require_non_null(has_null))?
+        .build()?;
+    Ok(Arc::new(plan))
 }

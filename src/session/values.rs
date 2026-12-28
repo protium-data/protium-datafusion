@@ -56,8 +56,14 @@ impl AnalyzerRule for RightValues {
                     expr, low, high, ..
                 }) => compare(vec![expr, low, high], schema, false)?,
                 Expr::InList(InList { expr, list, .. }) => {
-                    let values = iter::once(expr.as_mut()).chain(list);
-                    compare(values.collect(), schema, true)?
+                    let tuple = matches!(expr.as_ref(), Expr::ScalarFunction(call)
+                        if call.func.name() == "struct");
+                    let values = iter::once(expr.as_mut()).chain(list).collect();
+                    if tuple {
+                        compare_fields(values, schema)?
+                    } else {
+                        compare(values, schema, true)?
+                    }
                 }
                 Expr::Case(Case {
                     expr: Some(expr),
@@ -68,13 +74,17 @@ impl AnalyzerRule for RightValues {
                     let values = iter::once(expr.as_mut()).chain(whens);
                     compare(values.collect(), schema, true)?
                 }
+                Expr::ScalarFunction(call) if call.func.name() == "round" => {
+                    check_product(call, schema)?;
+                    false
+                }
                 Expr::ScalarFunction(call) if call.func.name() == "regexp_like" => {
                     call.args.get_mut(1).is_some_and(keep_backslashes)
                 }
                 Expr::ScalarFunction(call) if call.args.iter().any(is_float) => {
                     convert_arguments(call, schema)
                 }
-                Expr::WindowFunction(window) => count_days(window, schema)?,
+                Expr::WindowFunction(window) => range_bounds(window, schema)?,
                 _ => false,
             })
         })
@@ -187,6 +197,60 @@ fn rewrite(
         })
     })?;
     Ok(plan.data)
+}
+
+/// A float literal turns the whole product into a double before `round` sees it.
+/// The user must choose decimal or floating point arithmetic explicitly.
+fn check_product(call: &ScalarFunction, schema: &DFSchema) -> DfResult<()> {
+    let Some(Expr::BinaryExpr(BinaryExpr {
+        left,
+        op: Operator::Multiply,
+        right,
+    })) = call.args.first()
+    else {
+        return Ok(());
+    };
+    for (number, other) in [(left, right), (right, left)] {
+        if is_float(number) && other.get_type(schema)?.is_decimal() {
+            return plan_err!(
+                "ROUND of a decimal times a floating point literal can lose digits. \
+                 Cast the literal to DECIMAL or the other factor to DOUBLE"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// SQL tuples are calls to `struct`. The type of each field is chosen separately.
+/// Comparing the structs directly lets DataFusion round literals before comparing them.
+fn compare_fields(values: Vec<&mut Expr>, schema: &DFSchema) -> DfResult<bool> {
+    let mut fields = Vec::new();
+    for value in values {
+        let Expr::ScalarFunction(call) = value else {
+            return Ok(false);
+        };
+        if call.func.name() != "struct" {
+            return Ok(false);
+        }
+        fields.push(&mut call.args);
+    }
+    let Some(width) = fields.first().map(|args| args.len()) else {
+        return Ok(false);
+    };
+    if fields.iter().any(|args| args.len() != width) {
+        return Ok(false);
+    }
+    let mut changed = false;
+    for i in 0..width {
+        let column: Vec<_> = fields.iter_mut().map(|args| &mut args[i]).collect();
+        if column
+            .iter()
+            .any(|value| value.get_type(schema).is_ok_and(|kind| kind.is_decimal()))
+        {
+            changed |= compare(column, schema, true)?;
+        }
+    }
+    Ok(changed)
 }
 
 /// Changes values that are compared with each other so that the answer is right.
@@ -369,8 +433,9 @@ fn keep_backslashes(pattern: &mut Expr) -> bool {
     has_backslash
 }
 
-/// Gives the numbers in `RANGE` a unit.
-fn count_days(window: &mut WindowFunction, schema: &DFSchema) -> DfResult<bool> {
+/// Bounds are cast to the type of the sort key. A scale of one would turn
+/// `RANGE 0.15 PRECEDING` into `RANGE 0.2 PRECEDING` and include an extra row.
+fn range_bounds(window: &mut WindowFunction, schema: &DFSchema) -> DfResult<bool> {
     let params = &mut window.params;
     let frame = &mut params.window_frame;
     let Some(order) = params.order_by.first() else {
@@ -380,6 +445,7 @@ fn count_days(window: &mut WindowFunction, schema: &DFSchema) -> DfResult<bool> 
         return Ok(false);
     }
     let order_type = order.expr.get_type(schema)?;
+    let mut scale = None;
     let mut changed = false;
     for bound in [&mut frame.start_bound, &mut frame.end_bound] {
         let (WindowFrameBound::Preceding(value) | WindowFrameBound::Following(value)) = bound
@@ -399,12 +465,39 @@ fn count_days(window: &mut WindowFunction, schema: &DFSchema) -> DfResult<bool> 
                  unit"
             );
         }
+        if order_type.is_decimal() {
+            let digits = bound_scale(number)?;
+            scale = Some(scale.map_or(digits, |current: i32| current.max(digits)));
+        }
         if is_date(&order_type) {
             number.push_str(" days");
             changed = true;
         }
     }
+    if let (Some((whole, places)), Some(scale)) = (decimal_digits(&order_type), scale)
+        && scale > places
+    {
+        let digits = whole.saturating_add(scale);
+        let kind = match digits {
+            1..=38 => DataType::Decimal128(digits as u8, scale as i8),
+            39..=76 => DataType::Decimal256(digits as u8, scale as i8),
+            _ => return plan_err!("RANGE offset needs more than 76 decimal digits"),
+        };
+        let key = &mut params.order_by[0].expr;
+        *key = cast(mem::take(key), kind);
+        changed = true;
+    }
     Ok(changed)
+}
+
+fn bound_scale(number: &str) -> DfResult<i32> {
+    let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        return plan_err!("RANGE offset {number} has too large an exponent");
+    };
+    let fraction = mantissa.split_once('.').map_or("", |(_, digits)| digits);
+    let places = i32::try_from(fraction.trim_end_matches('0').len()).unwrap_or(i32::MAX);
+    Ok(places.saturating_sub(exponent).max(0))
 }
 
 fn is_date(kind: &DataType) -> bool {
