@@ -1,37 +1,29 @@
 # <img src="https://raw.githubusercontent.com/protium-data/protium/main/website/github-avatar.svg" width="36" height="36" align="top" alt="">&nbsp;Protium for DataFusion
 
-Register a `.protium` file as a table in Apache DataFusion. Queries can skip stripes using
-column statistics and filters. The provider reads columns on demand and skips pages that
-cannot contribute rows.
+Register a [`.protium` file](https://github.com/protium-data/protium) as a table in
+Apache DataFusion. Queries can skip stripes using column statistics and filters.
+The provider reads columns on demand and skips pages that cannot contribute rows.
 
-See the [changelog](CHANGELOG.md) for breaking changes and version requirements.
-
-## Build and test
-
-This crate uses Rust 1.95 or later, DataFusion 56 and Arrow 60. Cargo fetches a fixed
-revision of [Protium](https://github.com/protium-data/protium) 0.2.0 with the `arrow` feature.
-
-```bash
-cargo test --locked
-cargo run --locked --example datafusion_smoke -- table.protium
-```
+This crate needs Rust 1.95 or later, DataFusion 56 and Arrow 60. See the
+[changelog](CHANGELOG.md) for breaking changes and the [contributor guide](CONTRIBUTING.md)
+to build and test the provider locally.
 
 ## Run a query
 
-To use this checkout in another project, add these dependencies. The example uses
-`tempfile` for the table and Tokio for the query.
+The standalone provider is not on crates.io yet. Add these dependencies to your project's
+`Cargo.toml`. Cargo fetches both Protium crates from Git. Keep the two revisions together
+so the application and the provider use the same copy of `protium`.
 
 ```toml
 [dependencies]
 protium = { git = "https://github.com/protium-data/protium.git", rev = "ff1ac88dbc06c3cadc870bad1d1c0a8cd796ae48", default-features = false, features = ["arrow"] }
-protium-datafusion = { path = "../protium-datafusion" }
+protium-datafusion = { git = "https://github.com/protium-data/protium-datafusion.git", rev = "1f1f81dc5835ab854e95c8f5250ea5a0110240b5" }
 datafusion = { version = "56", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tempfile = "3"
 ```
 
-A file becomes a table of a DataFusion session. Queries read only the columns that they need, and
-skip stripes and pages where no row can match.
+The example writes a temporary file, registers it as a table and counts rows by state.
 
 This crate pins `arrow-cast` to 60.2.0. Version 60.3 rounds times before 1970 down.
 DataFusion 56 expects truncation toward zero when it rewrites a filter, so a query
