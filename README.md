@@ -1,4 +1,4 @@
-# Protium for DataFusion
+# <img src="https://raw.githubusercontent.com/protium-data/protium/main/website/github-avatar.svg" width="36" height="36" align="top" alt=""> Protium for DataFusion
 
 Register a `.protium` file as a table in Apache DataFusion. Queries can skip stripes using
 column statistics and filters. The provider reads columns on demand and skips pages that
