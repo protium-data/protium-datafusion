@@ -80,13 +80,23 @@ async fn keys_are_not_unique_after_a_join() {
     .await;
 }
 
+/// Keep the join results in both sessions. DataFusion 56.1 preserves the comparison
+/// of each key when it combines joins and filters.
+async fn check_joins(tables: &[&str], queries: &[(&str, &[&str])]) {
+    for session in sessions(tables).await {
+        for (query, expected) in queries {
+            assert_eq!(rows(&session, query).await, *expected, "{query}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn nulls_match_only_in_is_not_distinct_from() {
     let tables = [
         "CREATE TABLE a(x INT, y INT) AS VALUES (1, 1), (NULL, 2), (NULL, NULL)",
         "CREATE TABLE b(x INT, y INT) AS VALUES (1, 1), (NULL, 2), (NULL, NULL)",
     ];
-    check(
+    check_joins(
         &tables,
         &[
             (
@@ -114,7 +124,7 @@ async fn joins_with_a_constant_keep_their_condition() {
         "CREATE TABLE b(flag BOOLEAN, v INT) AS VALUES (true, 1), (false, 2), (NULL, 3)",
         "CREATE TABLE c(k INT NOT NULL, x INT NOT NULL) AS VALUES (1, 1), (2, 2), (9, 9)",
     ];
-    check(
+    check_joins(
         &tables,
         &[(
             "SELECT a.d, c.x, b.v FROM a LEFT JOIN c ON a.d = c.k JOIN b ON
