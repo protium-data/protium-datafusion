@@ -18,11 +18,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-15]
-        event:
-          - ${{ github.event_name }}
+        manual:
+          - ${{ github.event_name == 'workflow_dispatch' }}
         exclude:
           - os: macos-15
-            event: push
+            manual: false
     steps:
       - uses: actions/checkout@v4
         with:
