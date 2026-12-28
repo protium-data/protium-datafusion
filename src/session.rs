@@ -73,7 +73,9 @@ use super::exec::ProtiumExec;
 ///   conditions after `HAVING`. See <https://github.com/apache/datafusion/issues/28751>.
 /// - `INTERSECT ALL` and `EXCEPT ALL` do not count equal rows, and `TABLESAMPLE` reads all rows.
 /// - `UNION` in a recursive query loses rows if several columns are texts, or several are true or
-///   false. This is an error. It still loses rows if several columns can be null.
+///   false. The session reports those queries and checks for nulls in the inputs when several
+///   keys can be null.
+/// - An anti join with the same table twice can push a filter to the wrong side of an outer join.
 /// - A condition of a join is forgotten if one side of it becomes a constant, such as
 ///   `b.flag = (c.x IS NULL)` with `WHERE c.x > 0`.
 /// - Queries with several joins can wait for ever if a scan uses the filters of the joins. See
@@ -88,7 +90,10 @@ use super::exec::ProtiumExec;
 /// - `price = 99999.99` does not find this price in a column of decimals, and
 ///   `coalesce(price, 99999.99)` is another number. See
 ///   <https://github.com/apache/datafusion/issues/28053>. Numbers with more than 15 digits are an
-///   error next to decimals and texts, unless they are in quotes.
+///   error next to decimals and texts, unless they are in quotes. The same rules apply to
+///   decimal fields of tuples in `IN` and `NOT IN`. In `round(price * 0.5, 2)`, cast the literal
+///   to a decimal or the price to a double to choose how to multiply.
+/// - A fractional `RANGE` is rounded to the scale of a decimal sort key.
 /// - `stop - start <= INTERVAL '3 days'` finds longer times too. See
 ///   <https://github.com/apache/datafusion/issues/26671>. Intervals are compared by their length
 ///   here, and a month has 30 days.
@@ -103,7 +108,8 @@ use super::exec::ProtiumExec;
 /// `sql_parser.collect_spans`, sets `execution.time_zone` to `+00:00` if it is not set, and changes
 /// the rules of the optimizer. Rules that you add to the session are not changed.
 ///
-/// The first error is still there in `|>`, in `WITH … AS MATERIALIZED`, and in data frames:
+/// Use [`create_logical_plan`] for piped aggregates. The first error can still occur in
+/// `WITH … AS MATERIALIZED` and in data frames:
 /// `DataFrame::aggregate` adds columns that do not depend on the others, and it can leave out one
 /// that is not used later. Write such a query in SQL, with a subquery in `FROM`.
 ///
@@ -171,7 +177,7 @@ fn logical_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             }
             "eliminate_cross_join" => has_inner_join_with_special_keys,
             "extract_equijoin_predicate" => is_join_with_equal_nulls,
-            "push_down_filter" => is_condition_on_total,
+            "push_down_filter" => must_keep_filter,
             "eliminate_duplicated_expr"
             | "eliminate_join"
             | "optimize_projections"
@@ -260,13 +266,26 @@ fn any_part(plan: &LogicalPlan, is_it: impl Fn(&LogicalPlan) -> bool) -> DfResul
 
 /// An aggregate without `GROUP BY`, or with a total from `ROLLUP`, has a row for no input too. So
 /// the rule must not apply a condition on its result to its input.
-fn is_condition_on_total(plan: &LogicalPlan) -> DfResult<bool> {
+fn must_keep_filter(plan: &LogicalPlan) -> DfResult<bool> {
     let LogicalPlan::Filter(filter) = plan else {
         return Ok(false);
     };
     let mut input = &filter.input;
     while let LogicalPlan::Filter(filter) = input.as_ref() {
         input = &filter.input;
+    }
+    // A predicate on a key can reach the wrong copy of a table, turning an earlier
+    // outer join into an inner join. Keep it above an anti join with overlapping names.
+    if let LogicalPlan::Join(join) = input.as_ref()
+        && join.join_type == JoinType::LeftAnti
+    {
+        return Ok(join.right.schema().iter().any(|(table, field)| {
+            table.is_some_and(|name| {
+                join.left
+                    .schema()
+                    .has_column_with_qualified_name(name, field.name())
+            })
+        }));
     }
     Ok(matches!(
         input.as_ref(),

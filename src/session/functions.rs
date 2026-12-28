@@ -7,8 +7,8 @@ use ::datafusion::arrow::datatypes::{
     ArrowPrimitiveType, DataType, DurationNanosecondType, Float64Type, IntervalMonthDayNano,
     IntervalMonthDayNanoType, IntervalUnit, TimeUnit,
 };
-use ::datafusion::common::cast::as_primitive_array;
-use ::datafusion::common::{ScalarValue, internal_err};
+use ::datafusion::common::cast::{as_boolean_array, as_primitive_array};
+use ::datafusion::common::{ScalarValue, exec_err, internal_err};
 use ::datafusion::error::Result as DfResult;
 use ::datafusion::logical_expr::{
     ColumnarValue, Expr, ScalarUDF, Volatility, cast, create_udf, lit,
@@ -99,6 +99,34 @@ fn change_all<From: ArrowPrimitiveType, To: ArrowPrimitiveType>(
         }
         ColumnarValue::Array(_) => ColumnarValue::Array(Arc::new(changed)),
     })
+}
+
+/// The check must run before recursive UNION removes duplicates. Mark it volatile
+/// so the optimizer cannot move it out of the recursion.
+pub(super) fn require_non_null(has_null: Expr) -> Expr {
+    static CHECK: LazyLock<ScalarUDF> = LazyLock::new(|| {
+        create_udf(
+            "check_recursive_union",
+            vec![DataType::Boolean],
+            DataType::Boolean,
+            Volatility::Volatile,
+            Arc::new(|args| {
+                let found = match args {
+                    [ColumnarValue::Array(values)] => as_boolean_array(values)?.true_count() > 0,
+                    [ColumnarValue::Scalar(ScalarValue::Boolean(Some(found)))] => *found,
+                    _ => return internal_err!("Expected a boolean for recursive UNION"),
+                };
+                if found {
+                    return exec_err!(
+                        "UNION in a recursive query can lose rows with nulls. \
+                         Use UNION ALL only if the recursion stops without removing duplicates"
+                    );
+                }
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))))
+            }),
+        )
+    });
+    CHECK.call(vec![has_null])
 }
 
 #[cfg(test)]

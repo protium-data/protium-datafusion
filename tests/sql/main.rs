@@ -3,6 +3,7 @@
 mod benchmark;
 mod correctness;
 mod dynamic_filters;
+mod guardrails;
 mod keys;
 mod orders;
 mod pruning_equivalence;
