@@ -4,7 +4,7 @@ Register a [`.protium` file](https://github.com/protium-data/protium) as a table
 Apache DataFusion. Queries can skip stripes using column statistics and filters.
 The provider reads columns on demand and skips pages that cannot contribute rows.
 
-This crate needs Rust 1.95 or later, DataFusion 56 and Arrow 60. See the
+This crate needs Rust 1.95 or later, DataFusion 56.1 and Arrow 60. See the
 [changelog](CHANGELOG.md) for breaking changes and the [contributor guide](CONTRIBUTING.md)
 to build and test the provider locally.
 
@@ -16,7 +16,7 @@ Add these dependencies to your project's `Cargo.toml`.
 [dependencies]
 protium = { version = "0.2", default-features = false, features = ["arrow"] }
 protium-datafusion = { version = "0.2" }
-datafusion = { version = "56", default-features = false }
+datafusion = { version = "56.1", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tempfile = "3"
 ```

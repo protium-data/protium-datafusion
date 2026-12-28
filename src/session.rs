@@ -18,7 +18,6 @@ mod values;
 
 use std::sync::Arc;
 
-use ::datafusion::common::NullEquality;
 use ::datafusion::common::config::ConfigOptions;
 use ::datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use ::datafusion::error::Result as DfResult;
@@ -56,9 +55,6 @@ use super::exec::ProtiumExec;
 ///   ignores columns, `DISTINCT` does nothing, joins lose rows, and window functions count too few
 ///   rows. See <https://github.com/apache/datafusion/issues/27112>.
 /// - `ORDER BY n, k` ignores `k` in some queries if the rows are in the order of `n` already.
-/// - Nulls match in `a = b` if the query also has a join with `IS NOT DISTINCT FROM`. See
-///   <https://github.com/apache/datafusion/issues/25704> and
-///   <https://github.com/apache/datafusion/issues/27215>.
 /// - A condition without columns, such as `0 < (SELECT count(*) FROM t)`, does not remove the row
 ///   of an aggregate without `GROUP BY`. See
 ///   <https://github.com/apache/datafusion/issues/26545>.
@@ -76,8 +72,6 @@ use super::exec::ProtiumExec;
 ///   false. The session reports those queries and checks for nulls in the inputs when several
 ///   keys can be null.
 /// - An anti join with the same table twice can push a filter to the wrong side of an outer join.
-/// - A condition of a join is forgotten if one side of it becomes a constant, such as
-///   `b.flag = (c.x IS NULL)` with `WHERE c.x > 0`.
 /// - Queries with several joins can wait for ever if a scan uses the filters of the joins. See
 ///   <https://github.com/apache/datafusion/issues/28034>.
 /// - `ORDER BY` with `max`, `min` or `count` as a window function does not sort, and neither do some
@@ -168,55 +162,37 @@ fn logical_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         rules.insert(position, Arc::new(CompareTotals));
     }
     for rule in &mut rules {
-        let is_wrong_for = match rule.name() {
+        *rule = match rule.name() {
             "decorrelate_lateral_join"
             | "decorrelate_predicate_subquery"
-            | "scalar_subquery_to_join" => {
-                *rule = Arc::new(Decorrelate(Arc::clone(rule)));
-                continue;
-            }
-            "eliminate_cross_join" => has_inner_join_with_special_keys,
-            "extract_equijoin_predicate" => is_join_with_equal_nulls,
-            "push_down_filter" => must_keep_filter,
+            | "scalar_subquery_to_join" => Arc::new(Decorrelate(Arc::clone(rule))),
+            "push_down_filter" => Arc::new(KeepFilters(Arc::clone(rule))),
             "eliminate_duplicated_expr"
             | "eliminate_join"
             | "optimize_projections"
-            | "replace_distinct_aggregate" => {
-                *rule = Arc::new(WithRightKeys(Arc::clone(rule)));
-                continue;
-            }
+            | "replace_distinct_aggregate" => Arc::new(WithRightKeys(Arc::clone(rule))),
             "common_sub_expression_eliminate"
             | "optimize_unions"
-            | "single_distinct_aggregation_to_group_by" => {
-                *rule = Arc::new(KeepOnError(Arc::clone(rule)));
-                continue;
-            }
+            | "single_distinct_aggregation_to_group_by" => Arc::new(KeepOnError(Arc::clone(rule))),
             _ => continue,
         };
-        *rule = Arc::new(Except {
-            rule: Arc::clone(rule),
-            is_wrong_for,
-        });
     }
     rules.insert(0, Arc::new(CountEqualRows));
     rules.push(Arc::new(MarkOtherJoins));
     rules
 }
 
-/// A rule that is not applied to the parts of a plan for which it is wrong.
+/// Keep filters above totals and anti joins with overlapping column names.
 #[derive(Debug)]
-struct Except {
-    rule: Arc<dyn OptimizerRule + Send + Sync>,
-    is_wrong_for: fn(&LogicalPlan) -> DfResult<bool>,
-}
+struct KeepFilters(Arc<dyn OptimizerRule + Send + Sync>);
 
-impl OptimizerRule for Except {
+impl OptimizerRule for KeepFilters {
     fn name(&self) -> &str {
-        self.rule.name()
+        self.0.name()
     }
 
     fn apply_order(&self) -> Option<ApplyOrder> {
-        self.rule.apply_order()
+        self.0.apply_order()
     }
 
     fn rewrite(
@@ -224,31 +200,11 @@ impl OptimizerRule for Except {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> DfResult<Transformed<LogicalPlan>> {
-        if (self.is_wrong_for)(&plan)? {
+        if must_keep_filter(&plan) {
             return Ok(Transformed::no(plan));
         }
-        self.rule.rewrite(plan, config)
+        self.0.rewrite(plan, config)
     }
-}
-
-/// Such a join has the keys of `IS NOT DISTINCT FROM`. The rule would add those of `=` to them.
-fn is_join_with_equal_nulls(plan: &LogicalPlan) -> DfResult<bool> {
-    Ok(
-        matches!(plan, LogicalPlan::Join(join) if join.null_equality == NullEquality::NullEqualsNull),
-    )
-}
-
-/// The rule compares nulls in all joins of a query as in the last one, and forgets a key such as
-/// `true = t.x`, which has a column on one side only.
-fn has_inner_join_with_special_keys(plan: &LogicalPlan) -> DfResult<bool> {
-    let is_special =
-        |(left, right): &(Expr, Expr)| !left.any_column_refs() || !right.any_column_refs();
-    any_part(plan, |part| {
-        matches!(part, LogicalPlan::Join(join)
-            if join.join_type == JoinType::Inner
-                && (join.null_equality == NullEquality::NullEqualsNull
-                    || join.on.iter().any(is_special)))
-    })
 }
 
 fn any_part(plan: &LogicalPlan, is_it: impl Fn(&LogicalPlan) -> bool) -> DfResult<bool> {
@@ -266,9 +222,9 @@ fn any_part(plan: &LogicalPlan, is_it: impl Fn(&LogicalPlan) -> bool) -> DfResul
 
 /// An aggregate without `GROUP BY`, or with a total from `ROLLUP`, has a row for no input too. So
 /// the rule must not apply a condition on its result to its input.
-fn must_keep_filter(plan: &LogicalPlan) -> DfResult<bool> {
+fn must_keep_filter(plan: &LogicalPlan) -> bool {
     let LogicalPlan::Filter(filter) = plan else {
-        return Ok(false);
+        return false;
     };
     let mut input = &filter.input;
     while let LogicalPlan::Filter(filter) = input.as_ref() {
@@ -279,19 +235,19 @@ fn must_keep_filter(plan: &LogicalPlan) -> DfResult<bool> {
     if let LogicalPlan::Join(join) = input.as_ref()
         && join.join_type == JoinType::LeftAnti
     {
-        return Ok(join.right.schema().iter().any(|(table, field)| {
+        return join.right.schema().iter().any(|(table, field)| {
             table.is_some_and(|name| {
                 join.left
                     .schema()
                     .has_column_with_qualified_name(name, field.name())
             })
-        }));
+        });
     }
-    Ok(matches!(
+    matches!(
         input.as_ref(),
         LogicalPlan::Aggregate(aggregate)
             if matches!(aggregate.group_expr[..], [] | [Expr::GroupingSet(_)])
-    ))
+    )
 }
 
 fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {

@@ -20,7 +20,7 @@ blake3 = "1"
 # DataFusion 56 rewrites timestamp predicates assuming truncation toward zero.
 # arrow-cast 60.3 rounds negative timestamps down and can lose matching rows.
 arrow-cast = { version = "=60.2.0", default-features = false }
-datafusion = { version = "56", default-features = false, features = [
+datafusion = { version = "56.1", default-features = false, features = [
     "nested_expressions",
     "string_expressions",
     "datetime_expressions",

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The provider needs DataFusion 56.1 or later in the 56 series. It now uses the upstream join
+  rules for null comparisons and constant keys. If you pinned 56.0, use `datafusion = "56.1"`.
+  Rust 1.95 and Arrow 60 are still supported.
+
 - Keep decimal precision in tuple `IN` and `NOT IN` comparisons and decimal `RANGE` bounds.
   Preserve unmatched rows in anti joins and grouping keys in piped aggregates.
 - Report an error for piped `RIGHT` and `FULL` joins with `USING` or `NATURAL` and for
