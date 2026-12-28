@@ -15,12 +15,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow::array::{Array, Float64Array, Int64Array};
+#[path = "../tests/common/results.rs"]
+mod results;
+
 use datafusion::prelude::SessionContext;
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, LogicalColumn, ProtiumWriter, Schema,
 };
 use protium_datafusion::ProtiumTableProvider;
+use rusqlite::types::Value;
 use rusqlite::{Connection, params};
 use tempfile::NamedTempFile;
 
@@ -252,21 +255,17 @@ fn build_sqlite(rows: &[Row]) -> NamedTempFile {
 // Timing helpers
 // ---------------------------------------------------------------------------
 
-/// Run `f` three times; return the median duration and the last result.
-fn median3<F, R>(mut f: F) -> (Duration, R)
-where
-    F: FnMut() -> R,
-{
+/// Compare each result after stopping its timer.
+fn median3<R>(mut run: impl FnMut() -> R, check: impl Fn(&R)) -> Duration {
     let mut times = [Duration::ZERO; 3];
-    let mut last: Option<R> = None;
-    for t in &mut times {
+    for time in &mut times {
         let start = Instant::now();
-        let r = f();
-        *t = start.elapsed();
-        last = Some(r);
+        let result = run();
+        *time = start.elapsed();
+        check(&result);
     }
     times.sort_unstable();
-    (times[1], last.unwrap())
+    times[1]
 }
 
 fn fmt_ms(d: Duration) -> String {
@@ -351,164 +350,22 @@ fn queries() -> Vec<Query> {
         },
         Query {
             id: 7,
-            description: "count(*), avg(eventtime) GROUP BY regionid LIMIT 5",
-            sql: "SELECT count(*), avg(eventtime) FROM hits GROUP BY regionid LIMIT 5",
+            description: "count(*), avg(eventtime) grouped and ordered by regionid, first five",
+            sql: "SELECT regionid, count(*), avg(eventtime) FROM hits GROUP BY regionid ORDER BY regionid LIMIT 5",
         },
     ]
 }
 
 // ---------------------------------------------------------------------------
-// Result envelope for one query × one engine
-// ---------------------------------------------------------------------------
+// Reference query
 
-#[derive(Debug)]
-struct QResult {
-    count_or_scalar: Option<i64>,
-    f64_scalar: Option<f64>,
-    row_count: usize,
-}
-
-// ---------------------------------------------------------------------------
-// Run one query on Protium — return median timing + representative result
-// ---------------------------------------------------------------------------
-
-fn run_protium(path: &Path, sql: &str) -> (Duration, QResult) {
-    let (t, batches) = median3(|| tokio_run!(protium_query(path, sql)));
-    let row_count: usize = batches.iter().map(|b| b.num_rows()).sum();
-
-    // Try to extract a representative scalar for correctness comparison.
-    let count_or_scalar = if row_count == 1 && !batches.is_empty() && batches[0].num_columns() >= 1
-    {
-        batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .map(|arr| arr.value(0))
-    } else {
-        None
-    };
-
-    let f64_scalar = if row_count == 1 && !batches.is_empty() && batches[0].num_columns() >= 1 {
-        batches[0]
-            .column(0)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .map(|arr| arr.value(0))
-    } else {
-        None
-    };
-
-    (
-        t,
-        QResult {
-            count_or_scalar,
-            f64_scalar,
-            row_count,
-        },
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Run one query on SQLite — return median timing + representative result
-// ---------------------------------------------------------------------------
-
-fn run_sqlite(conn: &Connection, sql: &str) -> (Duration, QResult) {
-    // First pass to get the shape of the result.
-    let stmt = conn.prepare(sql).expect("prepare");
-    let col_count = stmt.column_count();
-    drop(stmt);
-
-    let (t, result) = median3(|| {
-        let mut stmt = conn.prepare(sql).expect("prepare");
-        let col_count_inner = stmt.column_count();
-        let mut rows_vec: Vec<Vec<rusqlite::types::Value>> = Vec::new();
-        let mut rows_iter = stmt
-            .query_map([], |row| {
-                let mut vals = Vec::with_capacity(col_count_inner);
-                for i in 0..col_count_inner {
-                    vals.push(
-                        row.get::<_, rusqlite::types::Value>(i)
-                            .unwrap_or(rusqlite::types::Value::Null),
-                    );
-                }
-                Ok(vals)
-            })
-            .expect("query_map");
-        for r in rows_iter.by_ref() {
-            rows_vec.push(r.expect("row"));
-        }
-        rows_vec
-    });
-
-    let row_count = result.len();
-
-    let count_or_scalar = if row_count == 1 && col_count >= 1 {
-        match result[0].first() {
-            Some(rusqlite::types::Value::Integer(n)) => Some(*n),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    let f64_scalar = if row_count == 1 && col_count >= 1 {
-        match result[0].first() {
-            Some(rusqlite::types::Value::Real(f)) => Some(*f),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    (
-        t,
-        QResult {
-            count_or_scalar,
-            f64_scalar,
-            row_count,
-        },
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Correctness assertion: Protium result must match SQLite result
-// ---------------------------------------------------------------------------
-
-fn assert_results_match(q: &Query, protium_r: &QResult, sqlite_r: &QResult, variant_label: &str) {
-    // Row count must match.
-    assert_eq!(
-        protium_r.row_count, sqlite_r.row_count,
-        "Query #{} ({}) variant={}: row_count mismatch: protium={} sqlite={}",
-        q.id, q.description, variant_label, protium_r.row_count, sqlite_r.row_count
-    );
-
-    // If both engines produced a scalar i64, they must be equal.
-    if let (Some(h), Some(s)) = (protium_r.count_or_scalar, sqlite_r.count_or_scalar) {
-        assert_eq!(
-            h, s,
-            "Query #{} ({}) variant={}: integer scalar mismatch: protium={} sqlite={}",
-            q.id, q.description, variant_label, h, s
-        );
-    }
-
-    // If both produced a scalar f64, they must be within 1e-6 relative.
-    if let (Some(h), Some(s)) = (protium_r.f64_scalar, sqlite_r.f64_scalar) {
-        let rel = if s.abs() > 1e-12 {
-            ((h - s) / s).abs()
-        } else {
-            (h - s).abs()
-        };
-        assert!(
-            rel < 1e-6,
-            "Query #{} ({}) variant={}: f64 scalar mismatch: protium={} sqlite={} rel_err={}",
-            q.id,
-            q.description,
-            variant_label,
-            h,
-            s,
-            rel
-        );
-    }
+fn sqlite_query(conn: &Connection, sql: &str) -> Vec<Vec<Value>> {
+    let mut stmt = conn.prepare(sql).expect("prepare");
+    let columns = stmt.column_count();
+    stmt.query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("read all SQLite values")
 }
 
 // ---------------------------------------------------------------------------
@@ -570,48 +427,29 @@ fn main() {
     }
 
     let mut timed: Vec<TimedRow> = Vec::new();
-    let mut correctness_failures: Vec<String> = Vec::new();
 
     for q in &qs {
         eprintln!("Query #{}: {}", q.id, q.description);
-
-        // Protium single
-        let (t_protium_s, protium_s_res) = run_protium(protium_single.path(), q.sql);
-        // Protium multi
-        let (t_protium_m, protium_m_res) = run_protium(protium_multi.path(), q.sql);
-        // SQLite
-        let (t_sq, sq_res) = run_sqlite(&sq_conn, q.sql);
-
-        // Correctness: both variants must match SQLite
-        let fail_s = std::panic::catch_unwind(|| {
-            assert_results_match(q, &protium_s_res, &sq_res, "single-stripe");
-        });
-        if let Err(e) = fail_s {
-            let msg = if let Some(s) = e.downcast_ref::<String>() {
-                s.clone()
-            } else if let Some(s) = e.downcast_ref::<&str>() {
-                (*s).to_string()
-            } else {
-                format!("query #{} single-stripe correctness panic", q.id)
-            };
-            eprintln!("  CORRECTNESS FAILURE (single): {msg}");
-            correctness_failures.push(msg);
-        }
-
-        let fail_m = std::panic::catch_unwind(|| {
-            assert_results_match(q, &protium_m_res, &sq_res, "multi-stripe");
-        });
-        if let Err(e) = fail_m {
-            let msg = if let Some(s) = e.downcast_ref::<String>() {
-                s.clone()
-            } else if let Some(s) = e.downcast_ref::<&str>() {
-                (*s).to_string()
-            } else {
-                format!("query #{} multi-stripe correctness panic", q.id)
-            };
-            eprintln!("  CORRECTNESS FAILURE (multi): {msg}");
-            correctness_failures.push(msg);
-        }
+        let reference = sqlite_query(&sq_conn, q.sql);
+        let measure = |file: &Path| {
+            median3(
+                || tokio_run!(protium_query(file, q.sql)),
+                |batches| {
+                    assert!(
+                        results::matches(&reference, batches),
+                        "Query #{} on {} disagrees with SQLite: {batches:?} vs {reference:?}",
+                        q.id,
+                        file.display()
+                    )
+                },
+            )
+        };
+        let t_protium_s = measure(protium_single.path());
+        let t_protium_m = measure(protium_multi.path());
+        let t_sq = median3(
+            || sqlite_query(&sq_conn, q.sql),
+            |rows| assert_eq!(rows, &reference),
+        );
 
         timed.push(TimedRow {
             q: q.id as usize,
@@ -619,7 +457,7 @@ fn main() {
             protium_single: t_protium_s,
             protium_multi: t_protium_m,
             sq: t_sq,
-            protium_single_rows: protium_s_res.row_count,
+            protium_single_rows: reference.len(),
         });
     }
 
@@ -659,7 +497,7 @@ fn main() {
         &mut report,
         "Each cell is the **median** of 3 executions.  \
         Correctness is asserted before any timing is accepted:  \
-        row counts and scalar values must match between Protium and SQLite for every query."
+        all rows and values must match between Protium and SQLite for every query."
     )
     .unwrap();
     writeln!(&mut report).unwrap();
@@ -712,28 +550,6 @@ fn main() {
 
     writeln!(&mut report).unwrap();
 
-    // Correctness flag
-    if !correctness_failures.is_empty() {
-        writeln!(
-            &mut report,
-            "**CORRECTNESS FAILURES** ({} queries returned different results):",
-            correctness_failures.len()
-        )
-        .unwrap();
-        for f in &correctness_failures {
-            writeln!(&mut report, "- {f}").unwrap();
-        }
-        writeln!(&mut report).unwrap();
-    } else {
-        writeln!(
-            &mut report,
-            "Correctness: all {} queries returned identical results on Protium and SQLite.",
-            timed.len()
-        )
-        .unwrap();
-        writeln!(&mut report).unwrap();
-    }
-
     writeln!(&mut report, "## Methodology").unwrap();
     writeln!(&mut report).unwrap();
     writeln!(
@@ -745,13 +561,12 @@ fn main() {
     writeln!(&mut report, "- Columns: watchid (monotone i64), eventtime (narrow-range i64), regionid (low-cardinality i64), userid (wide-range i64), urllen (narrow int), isrefresh (0/1 int), responsetime (narrow-range f64), costcents (f64).").unwrap();
     writeln!(&mut report, "- Protium files: single-stripe (all rows in one stripe) and 10-stripe (~1 000 rows/stripe, default pipeline for each column).").unwrap();
     writeln!(&mut report, "- SQLite: WAL mode, NORMAL synchronous, no indexes beyond rowid, `bundled` feature (SQLite {}).", rusqlite::version()).unwrap();
-    writeln!(&mut report, "- Timing: median of 3 repeated identical SQL executions on the same in-process connection/context.").unwrap();
+    writeln!(&mut report, "- Timing: median of 3 runs. SQLite reuses its connection. Each Protium run includes creating a runtime and session.").unwrap();
     writeln!(
         &mut report,
         "- Protium engine: DataFusion via `ProtiumTableProvider`; tokio multi-thread runtime."
     )
     .unwrap();
-    writeln!(&mut report, "- Round-trip verification: Protium file round-trip is asserted at write time (ProtiumWriter → ProtiumReader → column equality) before timing starts.").unwrap();
     writeln!(
         &mut report,
         "- No SQLite indexes added — would unfairly favour SQLite."
@@ -789,15 +604,4 @@ fn main() {
 
     std::fs::create_dir_all("target").ok();
     std::fs::write("target/sqlite-comparison.md", &report).expect("write report");
-
-    // ------------------------------------------------------------------
-    // 6. Fail if a result was wrong
-    // ------------------------------------------------------------------
-    if !correctness_failures.is_empty() {
-        panic!(
-            "{} correctness failure(s) detected:\n  - {}",
-            correctness_failures.len(),
-            correctness_failures.join("\n  - ")
-        );
-    }
 }

@@ -31,3 +31,11 @@ When updating Arrow or DataFusion, check the timestamp filter test
 `times_before_1970_can_be_converted_to_seconds` with the proposed versions.
 Keep the `arrow-cast` constraint until the cast and the predicate agree on both
 sides of the epoch. Run the SQL suite again after updating the lock file.
+
+## SQL benchmarks
+
+Run `cargo test --locked --test sql -- pruning_equivalence pushdown::pruning benchmark::`
+to compare with full scans, check which stripes and pages are skipped and test the
+result comparison. Then run `cargo bench --locked --bench sqlite_comparison_report`.
+The benchmark compares every result with SQLite for both one stripe and ten stripes.
+The SQL benchmarks workflow keeps the report from `target/sqlite-comparison.md`.

@@ -1,5 +1,6 @@
 //! SQL queries with DataFusion.
 
+mod benchmark;
 mod correctness;
 mod dynamic_filters;
 mod keys;
