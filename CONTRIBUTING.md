@@ -32,8 +32,8 @@ When updating Arrow or DataFusion, check the timestamp filter test
 Keep the `arrow-cast` constraint until the cast and the predicate agree on both
 sides of the epoch. Run the SQL suite again after updating the lock file.
 
-Pull requests and manual CI runs test on Linux and Apple Silicon.
-Pushes to main run on Linux.
+Pull requests and pushes to main run on Linux.
+Start CI manually to test on both Linux and Apple Silicon.
 
 ## SQL benchmarks
 
